@@ -46,18 +46,31 @@ behaviour, and then extend it to the full contract of `ArturRios.Billing`'s firs
 
 ## Family
 
-`ArturRios.Billing` is one package of five, each in its own repository on Forgejo:
+`ArturRios.Billing` is one package of the family below, on Forgejo:
 
 | Repository | Package | Role |
 |---|---|---|
-| [`dotnet-billing`](https://git.techcraftsmen.net/artur-rios/dotnet-billing) | `ArturRios.Billing` | The contract: interface, neutral types, null provider and shared helpers |
-| [`dotnet-billing-testing`](https://git.techcraftsmen.net/artur-rios/dotnet-billing-testing) | `ArturRios.Billing.Testing` | The conformance kit every provider's tests run |
+| [`dotnet-billing`](https://git.techcraftsmen.net/artur-rios/dotnet-billing) | `ArturRios.Billing` | The provider contract: interface, neutral types, null provider and shared helpers |
+| [`dotnet-billing`](https://git.techcraftsmen.net/artur-rios/dotnet-billing) | `ArturRios.Billing.Gateway` | The payment-gateway contract a billing engine (Moneta) uses to move money |
+| [`dotnet-billing-testing`](https://git.techcraftsmen.net/artur-rios/dotnet-billing-testing) | `ArturRios.Billing.Testing` | The conformance kit every provider's and gateway's tests run, and the fake gateway |
 | [`dotnet-billing-paddle`](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle) | `ArturRios.Billing.Paddle` | Paddle Billing, merchant of record; extracted from Heimdall |
 | [`dotnet-billing-polar`](https://git.techcraftsmen.net/artur-rios/dotnet-billing-polar) | `ArturRios.Billing.Polar` | Polar, merchant of record |
-| [`dotnet-billing-stripe`](https://git.techcraftsmen.net/artur-rios/dotnet-billing-stripe) | `ArturRios.Billing.Stripe` | Stripe, as the seller or with Managed Payments |
+| [`dotnet-billing-stripe`](https://git.techcraftsmen.net/artur-rios/dotnet-billing-stripe) | `ArturRios.Billing.Stripe` | Stripe Billing, as the seller or with Managed Payments |
+| [`dotnet-billing-stripe`](https://git.techcraftsmen.net/artur-rios/dotnet-billing-stripe) | `ArturRios.Billing.Stripe.Gateway` | Stripe behind the payment-gateway contract |
+| [`dotnet-billing-moneta`](https://git.techcraftsmen.net/artur-rios/dotnet-billing-moneta) | `ArturRios.Billing.Moneta` | Moneta, the owner's billing engine, behind the provider contract |
 
-They are built in that order: the contract first, then the conformance kit, then the Paddle package,
-which sets the pattern, and then Polar and Stripe.
+They are built in this order (decided on 2026-12-12, see the
+[Stripe-first billing design](https://git.techcraftsmen.net/artur-rios/moneta-docs/src/branch/develop/docs/superpowers/specs/2026-12-12-stripe-first-billing-design.md)):
+
+1. `dotnet-billing`'s two packages;
+2. the conformance kit;
+3. the Stripe gateway package;
+4. Moneta, which charges through it;
+5. `ArturRios.Billing.Moneta`;
+6. Heimdall, which moves onto `ArturRios.Billing` and `ArturRios.Billing.Moneta`.
+
+The Paddle, Polar and Stripe Billing provider packages come after; this one, extracted from Heimdall,
+sets their pattern.
 
 ## Specifications
 
