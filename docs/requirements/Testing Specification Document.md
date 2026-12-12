@@ -56,6 +56,9 @@ is defined in the [Development Workflow Document](Development%20Workflow%20Docum
 No tests for: the neutral records and the core helpers, which `ArturRios.Billing` tests; plain
 settings types with no behaviour beyond their checks, which the options tests cover.
 
+`PaddleConformanceTests` declares that Paddle takes no idempotency keys (BR-26): the kit checks that a
+missing or over-long key is refused, and does not expect a key to reach the stub.
+
 ## 4. Test project layout
 
 The test project mirrors the package, one test class per production class, named `<Class>Tests`.
