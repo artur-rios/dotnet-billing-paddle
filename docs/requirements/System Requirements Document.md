@@ -109,6 +109,7 @@ graph LR
 | FR-CL-10 | The system shall never log the API key, the webhook secret, a request or response body, a reference, or a path with its ids. |
 | FR-CL-11 | The system shall remove `IHttpClientFactory`'s default loggers from its HTTP client. |
 | FR-CL-12 | The system shall authenticate every call with the API key as a bearer token. |
+| FR-CL-13 | The system shall check a creating or changing call's idempotency key with the core's `IdempotencyKeys` before anything else, answering Rejected with its code without calling Paddle, and shall send Paddle no key, since Paddle documents none; that it still takes none is confirmed against Paddle's documentation at implementation time. |
 
 ### 3.3 Checkouts (CK)
 
@@ -134,6 +135,7 @@ graph LR
 | FR-CK-18 | The system shall cancel a `draft` or `ready` transaction by setting its status to `canceled` (`PATCH /transactions/{id}`), and answer Canceled. |
 | FR-CK-19 | The system shall answer a cancel request for a transaction already `canceled` with Canceled, without changing it. |
 | FR-CK-20 | The system shall answer Rejected with Paddle's error code when Paddle refuses to cancel a transaction. |
+| FR-CK-21 | The system shall, for a request with a customer email and no customer id, find the Paddle customer with exactly that email (`GET /customers` with `email` and `status` `active,archived`), create one (`POST /customers`) when none exists, read again when the create answers 409 `customer_already_exists`, and set the transaction's `customer_id` to the customer found; a failed find or create is answered as the checkout's result. |
 
 ### 3.4 Subscription Management (SU)
 
@@ -144,10 +146,11 @@ graph LR
 | FR-SU-03 | The system shall answer Rejected with `billing.quantity_invalid`, without calling Paddle, for a quantity change below one. |
 | FR-SU-04 | The system shall change a subscription's quantity by replacing its items with its current price id at the new quantity (`PATCH /subscriptions/{id}`), with `proration_billing_mode` `prorated_immediately`. |
 | FR-SU-05 | The system shall read the subscription (`GET /subscriptions/{id}`) for its current price id and quantity before a plan or quantity change, and answer that read's failure as the change's result. |
-| FR-SU-06 | The system shall cancel a subscription at once (`POST /subscriptions/{id}/cancel` with `effective_from` `immediately`), answering every 4xx as Rejected. |
+| FR-SU-06 | The system shall cancel a subscription asked Immediately (`POST /subscriptions/{id}/cancel` with `effective_from` `immediately`), answering every 4xx as Rejected. |
 | FR-SU-07 | The system shall answer whether a subscription is canceled from its status (`GET /subscriptions/{id}`): Canceled for `canceled`, NotCanceled for `active`, `trialing`, `past_due` and `paused`. |
 | FR-SU-08 | The system shall answer Unavailable, a 4xx included, when it cannot read a subscription whose cancellation it is asked about. |
 | FR-SU-09 | The system shall answer Unavailable for a subscription status it does not know when asked whether it is canceled, and log it with the path template and the status. |
+| FR-SU-10 | The system shall cancel a subscription asked AtPeriodEnd with `POST /subscriptions/{id}/cancel` and `effective_from` `next_billing_period`, which Paddle records as a scheduled change, and answer Ok with true. |
 
 ### 3.5 Customer Portal (PT)
 
@@ -163,7 +166,7 @@ graph LR
 | FR-PR-01 | The system shall read the prices of every price id in the price map (`GET /prices` filtered by id), following Paddle's pagination until every page is read. |
 | FR-PR-02 | The system shall report each returned price under the plan code and cycle, or the one-off product code, its price id maps to, with no cycle for a one-off product. |
 | FR-PR-03 | The system shall leave out a returned price whose id is not in the price map. |
-| FR-PR-04 | The system shall report each price's `unit_price.amount` as a whole number of minor units and its `unit_price.currency_code` as the currency. |
+| FR-PR-04 | The system shall report each price as a `Price` with one `PriceAmount`: `unit_price.amount` as a whole number of minor units, and `unit_price.currency_code` as the currency. |
 | FR-PR-05 | The system shall answer Unavailable when a returned price lacks a readable id, amount or currency. |
 
 ### 3.7 Webhook Reading (WH)
@@ -344,9 +347,9 @@ at once (FR-SU-06).
 | Feature | Requirements |
 | --- | --- |
 | F-01 Registration and settings | FR-RG-01 through FR-RG-16 |
-| F-02 Paddle client | FR-CL-01 through FR-CL-12 |
-| F-03 Checkouts | FR-CK-01 through FR-CK-20 |
-| F-04 Subscription management | FR-SU-01 through FR-SU-09 |
+| F-02 Paddle client | FR-CL-01 through FR-CL-13 |
+| F-03 Checkouts | FR-CK-01 through FR-CK-21 |
+| F-04 Subscription management | FR-SU-01 through FR-SU-10 |
 | F-05 Customer portal | FR-PT-01 through FR-PT-02 |
 | F-06 Prices | FR-PR-01 through FR-PR-05 |
 | F-07 Webhook reading | FR-WH-01 through FR-WH-18 |
@@ -378,3 +381,4 @@ at once (FR-SU-06).
 | BR-23 | FR-WH-14 |
 | BR-24 | FR-CK-06, FR-SU-03, FR-SU-04, FR-SU-05, FR-WH-11 |
 | BR-25 | FR-WH-04 |
+| BR-26 | FR-CL-13, FR-CK-21, FR-SU-06, FR-SU-10, FR-PR-04 |

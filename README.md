@@ -18,7 +18,10 @@ behaviour, and then extend it to the full contract of `ArturRios.Billing`'s firs
 - Implements every operation of `IBillingProvider` over Paddle's REST API: checkouts (as Paddle
   transactions), plan and quantity changes, cancellation, subscription reads, the customer portal,
   prices, and webhooks.
-- Sells subscriptions and one-off purchases, with trials, quantities and coupons.
+- Sells subscriptions and one-off purchases, with trials, quantities and coupons, and cancels a
+  subscription at once or at the end of its period.
+- Gives a first-time customer's email to Paddle by finding or creating the Paddle customer. Paddle
+  takes no idempotency key, so every call is kept harmless to repeat instead.
 - Offers the **embedded** checkout style — Paddle.js opened on the app's own checkout page, as
   Heimdall does today. Paddle serves no checkout page of its own: a transaction's checkout link is
   the seller's own page, so a request for the hosted style is Rejected.

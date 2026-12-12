@@ -129,7 +129,7 @@ graph LR
 | **Description** | The app starts a checkout for a subscription to a plan and cycle, or for a one-off product, with a quantity and optionally a coupon, and gets back what its checkout page needs to open it with Paddle.js. |
 | **Preconditions** | The provider is registered (UC-01). |
 | **Postconditions** | Paddle holds a new transaction carrying the price, quantity, discount, the reference and its proof; the app holds its id and checkout address. |
-| **Requirements** | FR-CK-01, FR-CK-02, FR-CK-03, FR-CK-04, FR-CK-05, FR-CK-06, FR-CK-07, FR-CK-08, FR-CK-09, FR-CK-10, FR-CK-11, FR-CK-12, FR-CK-13, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
+| **Requirements** | FR-CK-01, FR-CK-02, FR-CK-03, FR-CK-04, FR-CK-05, FR-CK-06, FR-CK-07, FR-CK-08, FR-CK-09, FR-CK-10, FR-CK-11, FR-CK-12, FR-CK-13, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-CK-21, FR-CL-13 |
 
 **Main Flow**
 
@@ -156,6 +156,9 @@ graph LR
 | AF-07 | Paddle refuses the API key | Rejected with Paddle's error code. |
 | AF-08 | Paddle fails, times out or cannot be reached, or answers without an id or `checkout.url` | Unavailable, logged by path template. |
 | AF-09 | The request allows customer coupons | The transaction is created as in the main flow; the app's page decides whether Paddle.js shows the discount field. |
+| AF-10 | The idempotency key is missing or longer than 255 characters | Rejected with the core's code; Paddle is not called. |
+| AF-11 | The request carries a customer email and no customer id | The system finds the Paddle customer with that email, or creates one, and sets the transaction's `customer_id`; a failed find or create is answered as the checkout's result. |
+| AF-12 | The app repeats the call with the same key after a timeout | Paddle takes no key, so a second draft transaction is created; the first never reached the customer and is never paid (BR-26). |
 
 ---
 
@@ -200,7 +203,7 @@ graph LR
 | **Description** | The app cancels a checkout it no longer wants paid, such as when the customer starts a newer one, and learns how the cancel ended. |
 | **Preconditions** | The provider is registered; the app holds a transaction id. |
 | **Postconditions** | An unpaid transaction is `canceled` at Paddle; a paid one is unchanged. |
-| **Requirements** | FR-CK-17, FR-CK-18, FR-CK-19, FR-CK-20, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
+| **Requirements** | FR-CK-17, FR-CK-18, FR-CK-19, FR-CK-20, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-CL-13 |
 
 **Main Flow**
 
@@ -219,6 +222,7 @@ graph LR
 | AF-04 | The transaction id is unknown to Paddle | Rejected with Paddle's error code. |
 | AF-05 | The transaction's status is one the package does not map | Unavailable, logged. |
 | AF-06 | Paddle fails, times out or cannot be reached | Unavailable. |
+| AF-07 | The idempotency key is missing or longer than 255 characters | Rejected with the core's code; Paddle is not called. |
 
 ---
 
@@ -232,7 +236,7 @@ graph LR
 | **Description** | The app moves a subscription to another plan or cycle, keeping its quantity, prorated and charged at once. |
 | **Preconditions** | The provider is registered; the app holds a subscription id. |
 | **Postconditions** | The subscription's item is the new price at the same quantity. |
-| **Requirements** | FR-SU-01, FR-SU-02, FR-SU-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
+| **Requirements** | FR-SU-01, FR-SU-02, FR-SU-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-CL-13 |
 
 **Main Flow**
 
@@ -251,6 +255,7 @@ graph LR
 | AF-03 | Paddle refuses the change (canceled subscription, a change within 30 minutes of the next billing) | Rejected with Paddle's error code. |
 | AF-04 | Reading the subscription fails | That read's result: Rejected or Unavailable. |
 | AF-05 | Paddle fails, times out or cannot be reached | Unavailable. |
+| AF-06 | The idempotency key is missing or longer than 255 characters | Rejected with the core's code; Paddle is not called. |
 
 ---
 
@@ -264,7 +269,7 @@ graph LR
 | **Description** | The app changes how many seats a subscription pays for, keeping its plan, prorated and charged at once. |
 | **Preconditions** | The provider is registered; the app holds a subscription id. |
 | **Postconditions** | The subscription's item is the same price at the new quantity. |
-| **Requirements** | FR-SU-03, FR-SU-04, FR-SU-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
+| **Requirements** | FR-SU-03, FR-SU-04, FR-SU-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-CL-13 |
 
 **Main Flow**
 
@@ -283,6 +288,7 @@ graph LR
 | AF-03 | The subscription id is unknown to Paddle | Rejected with Paddle's error code. |
 | AF-04 | Reading the subscription fails | That read's result: Rejected or Unavailable. |
 | AF-05 | Paddle fails, times out or cannot be reached | Unavailable. |
+| AF-06 | The idempotency key is missing or longer than 255 characters | Rejected with the core's code; Paddle is not called. |
 
 ---
 
@@ -293,14 +299,14 @@ graph LR
 | **ID** | UC-07 |
 | **Name** | Cancel a subscription |
 | **Actors** | Consuming app, Paddle |
-| **Description** | The app cancels a subscription at once, so Paddle takes no further payment. |
+| **Description** | The app cancels a subscription at once, so Paddle takes no further payment, or at the end of its period, so the customer keeps what was paid for. |
 | **Preconditions** | The provider is registered; the app holds a subscription id. |
 | **Postconditions** | The subscription is `canceled` at Paddle. |
-| **Requirements** | FR-SU-06, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
+| **Requirements** | FR-SU-06, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-SU-10, FR-CL-13 |
 
 **Main Flow**
 
-1. The app calls `CancelSubscriptionAsync` with the subscription id.
+1. The app calls `CancelSubscriptionAsync` with the subscription id, Immediately, and an idempotency key.
 2. The system asks Paddle to cancel it with `effective_from` `immediately`.
 3. The system answers Ok with `true`.
 
@@ -310,6 +316,8 @@ graph LR
 | --- | --- | --- |
 | AF-01 | Paddle refuses (already canceled, within 30 minutes of the next billing, unknown id) | Rejected with Paddle's error code; the app may ask UC-08 whether it is already canceled. |
 | AF-02 | Paddle fails, times out or cannot be reached | Unavailable. |
+| AF-03 | The app asks AtPeriodEnd | The system sends `effective_from` `next_billing_period` and answers Ok with `true`; Paddle keeps the subscription `active` with a scheduled cancellation. |
+| AF-04 | The idempotency key is missing or longer than 255 characters | Rejected with the core's code; Paddle is not called. |
 
 ---
 
@@ -388,7 +396,7 @@ graph LR
 1. The app calls `GetPricesAsync`.
 2. The system reads every mapped price id from Paddle, page by page.
 3. The system maps each price back to its plan code and cycle, or its product code.
-4. The system answers Ok with the list of `Price`, amounts in minor units.
+4. The system answers Ok with the list of `Price`, each with one amount in minor units and its currency.
 
 **Alternative Flows**
 
@@ -444,12 +452,12 @@ graph LR
 | Use Case | Requirements |
 | --- | --- |
 | UC-01: Register the provider | FR-RG-01, FR-RG-02, FR-RG-03, FR-RG-04, FR-RG-05, FR-RG-06, FR-RG-07, FR-RG-08, FR-RG-09, FR-RG-10, FR-RG-11, FR-RG-12, FR-RG-13, FR-RG-14, FR-RG-15, FR-RG-16, FR-CL-08, FR-CL-11, FR-CL-12 |
-| UC-02: Start a checkout | FR-CK-01, FR-CK-02, FR-CK-03, FR-CK-04, FR-CK-05, FR-CK-06, FR-CK-07, FR-CK-08, FR-CK-09, FR-CK-10, FR-CK-11, FR-CK-12, FR-CK-13, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
+| UC-02: Start a checkout | FR-CK-01, FR-CK-02, FR-CK-03, FR-CK-04, FR-CK-05, FR-CK-06, FR-CK-07, FR-CK-08, FR-CK-09, FR-CK-10, FR-CK-11, FR-CK-12, FR-CK-13, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-CK-21, FR-CL-13 |
 | UC-03: Read a checkout's state | FR-CK-14, FR-CK-15, FR-CK-16, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
-| UC-04: Cancel a checkout | FR-CK-17, FR-CK-18, FR-CK-19, FR-CK-20, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
-| UC-05: Change a subscription's plan | FR-SU-01, FR-SU-02, FR-SU-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
-| UC-06: Change a subscription's quantity | FR-SU-03, FR-SU-04, FR-SU-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
-| UC-07: Cancel a subscription | FR-SU-06, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
+| UC-04: Cancel a checkout | FR-CK-17, FR-CK-18, FR-CK-19, FR-CK-20, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-CL-13 |
+| UC-05: Change a subscription's plan | FR-SU-01, FR-SU-02, FR-SU-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-CL-13 |
+| UC-06: Change a subscription's quantity | FR-SU-03, FR-SU-04, FR-SU-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-CL-13 |
+| UC-07: Cancel a subscription | FR-SU-06, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10, FR-SU-10, FR-CL-13 |
 | UC-08: Read whether a subscription is canceled | FR-SU-07, FR-SU-08, FR-SU-09, FR-CL-01, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
 | UC-09: Open the customer portal | FR-PT-01, FR-PT-02, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |
 | UC-10: Read prices | FR-PR-01, FR-PR-02, FR-PR-03, FR-PR-04, FR-PR-05, FR-CL-01, FR-CL-02, FR-CL-03, FR-CL-04, FR-CL-05, FR-CL-06, FR-CL-07, FR-CL-09, FR-CL-10 |

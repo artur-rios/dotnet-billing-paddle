@@ -57,6 +57,7 @@ any change comes in its own later pull request.
 | BR-23 | Trials come from the Paddle price's `trial_period`; the package reports them and sets none per checkout. | Paddle has no per-transaction trial. |
 | BR-24 | A quantity is the transaction item's `quantity`; a quantity change sends the subscription's complete item list with the new quantity, prorated immediately. | Paddle replaces the whole item list on update. |
 | BR-25 | The webhook timestamp tolerance stays at Heimdall's 5 minutes, though Paddle's own SDKs default to 5 seconds. | Ported; a change comes in its own pull request. |
+| BR-26 | Paddle's API documents no idempotency key (checked 2026-12-12), so the package checks the app's key and sends none, keeping each call harmless to repeat as the core's BR-47 describes: a repeated checkout leaves a second draft transaction, never paid, and a repeated change or cancellation changes nothing again. A checkout with a customer email and no customer id is given the Paddle customer with that email, found or created. A subscription is cancelled at once with `effective_from` `immediately`, or at the end of its period with `next_billing_period`. Each price is reported in its one `unit_price` currency. | The core's BR-47, BR-48 and BR-49; Paddle takes a customer on a transaction only by id. |
 
 ## Validation Constraints
 
