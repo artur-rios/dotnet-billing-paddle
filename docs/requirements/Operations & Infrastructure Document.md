@@ -97,9 +97,9 @@ dotnet-billing-paddle/
 | IR-03 | The library shall generate its XML documentation file and ship it in the package. |
 | IR-04 | The test project shall reference the library and `ArturRios.Billing.Testing`, and nothing in the library shall reference the kit. |
 | IR-05 | Every test shall carry a `Category` trait of `Unit` or `Functional`. |
-| IR-06 | `ci/test.sh` shall restore, check formatting with `dotnet format --verify-no-changes`, build in Release, and fail on a test with no `Category` trait. |
+| IR-06 | `ci/test.sh` shall restore, check formatting with `dotnet format --verify-no-changes`, build in Release, and fail on a test with no `Category` trait. The `coverage` check runs it first; it runs no test itself. |
 | IR-07 | `ci/coverage.sh` shall run every test once with coverage, fail when any test is skipped, and produce the HTML coverage report. |
-| IR-08 | `yggdrasil.yml` shall declare the `test` and `coverage` checks, the branch policy that checks a `release/x.y.z` version against the package's `<Version>`, the documentation site's deploy with the coverage report as input, and `publish.nuget` through `ci/pack.sh`. |
+| IR-08 | `yggdrasil.yml` shall declare the `coverage` check alone, which runs `ci/test.sh` before the tests (there is no separate `test` check, as in `dotnet-jwt`), the branch policy that checks a `release/x.y.z` version against the package's `<Version>`, the documentation site's deploy with the coverage report as input, and `publish.nuget` through `ci/pack.sh`. |
 | IR-09 | `ci/pack.sh` shall pack the library with the version of the owner's tag, and fail when they differ. |
 | IR-10 | The repository shall carry `CHANGELOG.md` (Keep a Changelog), `CONTRIBUTING.md`, `LICENSE` (Artur Rios Attribution License), `.editorconfig` and `renovate.json`, as `dotnet-jwt` does. |
 | IR-11 | The Hugo documentation site under `docs/` shall build with the repository's own Dart Sass, and serve the coverage report at `/coverage-report/`. |
@@ -155,8 +155,8 @@ warnings.
 
 ## 6. Build & Delivery
 
-- **Pull requests** into `develop` and `main` run the `test` and `coverage` checks and the branch
-  policy on Jenkins, which posts them to Forgejo as commit statuses. All must be green before a human
+- **Pull requests** into `develop` and `main` run the `coverage` check (format, build, test
+  categories, then every test with coverage) and the branch policy on Jenkins, which posts them to Forgejo as commit statuses. All must be green before a human
   merges.
 - **Releases** follow `CONTRIBUTING.md`: a CHANGELOG pull request into `develop`, then
   `release/x.y.z` into `main`; the owner's annotated tag on the merge commit runs `publish.nuget`,
