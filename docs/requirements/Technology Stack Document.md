@@ -46,16 +46,16 @@ when the foundation issue adds the package, and written here then.
 
 | Package | Version | Used by | Role |
 | --- | --- | --- | --- |
-| **ArturRios.Billing** | `0.1.0` | The package | The contract: `IBillingProvider`, the neutral records and enums, `CheckoutRequestValidator`, `ReferenceProof`, `PrefixedSettings`, `PlanMap`, `CouponMap`, `SignatureComparison`, `WebhookHeaders` and `BillingErrorCodes`. |
-| **ArturRios.Billing.Testing** | `0.1.0` | The test project only | The conformance kit the provider runs. |
+| **ArturRios.Billing** | `0.3.0` | The package | The contract: `IBillingProvider`, the neutral records and enums, `CheckoutRequestValidator`, `ReferenceProof`, `PrefixedSettings`, `PlanMap`, `CouponMap`, `SignatureComparison`, `WebhookHeaders` and `BillingErrorCodes`. |
+| **ArturRios.Billing.Testing** | `0.4.0` | The test project only | The conformance kit the provider runs. |
 
 ### 3.2 Third-party
 
 | Package | Version | Used by | Role |
 | --- | --- | --- | --- |
-| **Microsoft.Extensions.Http** | latest stable at implementation time, of the .NET 10 line | The package | `IHttpClientFactory` and the typed `HttpClient` of `PaddleClient`, with the factory's loggers removed. |
-| **Microsoft.Extensions.DependencyInjection.Abstractions** | latest stable at implementation time, of the .NET 10 line | The package | `IServiceCollection`, for `AddPaddleBilling`. |
-| **Microsoft.Extensions.Logging.Abstractions** | latest stable at implementation time, of the .NET 10 line | The package | `ILogger<T>`, for templated log lines. |
+| **Microsoft.Extensions.Http** | `10.0.16` | The package | `IHttpClientFactory` and the typed `HttpClient` of `PaddleClient`, with the factory's loggers removed. |
+| **Microsoft.Extensions.DependencyInjection.Abstractions** | `10.0.16` | The package | `IServiceCollection`, for `AddPaddleBilling`. |
+| **Microsoft.Extensions.Logging.Abstractions** | `10.0.16` | The package | `ILogger<T>`, for templated log lines. |
 | **System.Text.Json** | in the .NET 10 shared framework | The package | Reading and writing Paddle's JSON. |
 | **System.Security.Cryptography** | in the .NET 10 shared framework | The package | HMAC-SHA256 of the `Paddle-Signature` check. |
 
@@ -86,11 +86,11 @@ None. The package's only outward dependency is Paddle Billing's REST API, reache
 
 | Concern | Technology | Version | How it is used |
 | --- | --- | --- | --- |
-| Result model | `BillingResult<T>` from ArturRios.Billing | `0.1.0` | Every operation answers Ok, Rejected or Unavailable; nothing throws for Paddle's answers. |
+| Result model | `BillingResult<T>` from ArturRios.Billing | `0.3.0` | Every operation answers Ok, Rejected or Unavailable; nothing throws for Paddle's answers. |
 | Logging | Microsoft.Extensions.Logging.Abstractions | see §3.2 | Warnings with the method, a templated path, the status and Paddle's error code; never ids, keys, secrets or bodies. |
 | Authentication to Paddle | Bearer API key | — | The `Authorization` header of every call. |
 | Webhook authentication | HMAC-SHA256 from the .NET shared framework | see §3.2 | The `Paddle-Signature` check, compared in constant time through `SignatureComparison`. |
-| Reference proof | `ReferenceProof` from ArturRios.Billing | `0.1.0` | Signs the reference into `custom_data` and verifies it in events. |
+| Reference proof | `ReferenceProof` from ArturRios.Billing | `0.3.0` | Signs the reference into `custom_data` and verifies it in events. |
 | Configuration | A `Func<string, string?>` reader under an app-chosen prefix, or a `PaddleOptions` object | — | Read once at registration; a wrong setting fails start-up. |
 
 ---
@@ -103,14 +103,14 @@ canonical list of the tools and versions.
 
 | Concern | Technology | Version | How it is used |
 | --- | --- | --- | --- |
-| Test framework | xunit.v3.mtp-off | `4.0.3` | `[Fact]`, `[Theory]` and `[Trait("Category", …)]`. |
-| Test runner | xunit.runner.visualstudio | `4.0.1` | Runs the suite under `dotnet test`. |
+| Test framework | xunit.v3.mtp-off | `4.0.4` | `[Fact]`, `[Theory]` and `[Trait("Category", …)]`. |
+| Test runner | xunit.runner.visualstudio | `4.0.2` | Runs the suite under `dotnet test`. |
 | Test SDK | Microsoft.NET.Test.Sdk | `18.12.0` | The `dotnet test` host. |
 | Coverage | coverlet.collector | `10.1.1` | Collects coverage in `ci/coverage.sh`. |
 | Coverage report | ReportGenerator (`dotnet-reportgenerator-globaltool`) | `5.6.0` | The HTML report the docs site serves. |
-| Conformance | ArturRios.Billing.Testing | `0.1.0` | The contract tests, run against the stubbed Paddle API. |
+| Conformance | ArturRios.Billing.Testing | `0.4.0` | The contract tests, run against the stubbed Paddle API. |
 | Test doubles | `PaddleStub`, ported from Heimdall, on a stub `HttpMessageHandler` | — | Answers Paddle's API in tests; no mocking library. |
-| Webhook test host | Microsoft.AspNetCore.TestHost | latest stable at implementation time, of the .NET 10 line | The minimal ASP.NET Core host of the Functional end-to-end webhook test. |
+| Webhook test host | Microsoft.AspNetCore.TestHost | `10.0.16` | The minimal ASP.NET Core host of the Functional end-to-end webhook test. |
 
 ---
 
@@ -121,17 +121,17 @@ canonical list of the tools and versions.
 | Platform | .NET (`net10.0`) | `10` |
 | SDK | .NET SDK | `10.0.404` |
 | Language | C# | `latest` |
-| First-party | ArturRios.Billing | `0.1.0` |
-| First-party | ArturRios.Billing.Testing | `0.1.0` |
-| Third-party | Microsoft.Extensions.Http | latest stable at implementation time (.NET 10 line) |
-| Third-party | Microsoft.Extensions.DependencyInjection.Abstractions | latest stable at implementation time (.NET 10 line) |
-| Third-party | Microsoft.Extensions.Logging.Abstractions | latest stable at implementation time (.NET 10 line) |
+| First-party | ArturRios.Billing | `0.3.0` |
+| First-party | ArturRios.Billing.Testing | `0.4.0` |
+| Third-party | Microsoft.Extensions.Http | `10.0.16` |
+| Third-party | Microsoft.Extensions.DependencyInjection.Abstractions | `10.0.16` |
+| Third-party | Microsoft.Extensions.Logging.Abstractions | `10.0.16` |
 | Shared framework | System.Text.Json | .NET 10 shared framework |
 | Shared framework | System.Security.Cryptography | .NET 10 shared framework |
-| Testing | xunit.v3.mtp-off | `4.0.3` |
-| Testing | xunit.runner.visualstudio | `4.0.1` |
+| Testing | xunit.v3.mtp-off | `4.0.4` |
+| Testing | xunit.runner.visualstudio | `4.0.2` |
 | Testing | Microsoft.NET.Test.Sdk | `18.12.0` |
 | Testing | coverlet.collector | `10.1.1` |
 | Testing | ReportGenerator | `5.6.0` |
-| Testing | Microsoft.AspNetCore.TestHost | latest stable at implementation time (.NET 10 line) |
+| Testing | Microsoft.AspNetCore.TestHost | `10.0.16` |
 | CI image | `mcr.microsoft.com/dotnet/sdk` | `10.0.404` |

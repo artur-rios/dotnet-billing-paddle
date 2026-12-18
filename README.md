@@ -9,9 +9,9 @@ It is an extraction: a working, tested implementation exists in Heimdall (`heimd
 `develop`, commit `fe19831e`). The job is to move it out, take Heimdall's names out of it, keep its
 behaviour, and then extend it to the full contract of `ArturRios.Billing`'s first version.
 
-> **Status:** specification complete, implementation not started. There is no code yet: this
-> repository holds the specification, and `ArturRios.Billing.Paddle` is not on nuget.org until its
-> first release, `0.1.0`.
+> **Status:** the foundation is in place (solution, test project wired to the conformance kit, CI and
+> the documentation site); the use cases come next. `ArturRios.Billing.Paddle` has no code yet and is
+> not on nuget.org until its first release, `0.1.0`.
 
 ## What it does
 
@@ -31,10 +31,8 @@ behaviour, and then extend it to the full contract of `ArturRios.Billing`'s firs
   reference only when the proof verifies, through the core's signing feature.
 - Reads its settings under a prefix the app chooses, and fails start-up on a missing or wrong one.
 - Never logs ids, secrets or bodies.
-- Will document, here once the code exists: Paddle's sandbox and live accounts, the API key, the
-  webhook destination and secret, the price-id map, the webhook events to subscribe to, what the
-  app's checkout page must do (load Paddle.js and open the transaction), the default payment link
-  Paddle requires, and the Content-Security-Policy that page needs.
+- Documents, under [Setting up Paddle](#setting-up-paddle), what an app sets up in Paddle and on its
+  own checkout page.
 
 ## What it doesn't do
 
@@ -124,6 +122,88 @@ package supports the embedded style only. The [System Requirements
 Document](docs/requirements/System%20Requirements%20Document.md) gives every setting's format and
 the overload that takes a ready options object.
 
+## Setting up Paddle
+
+> **Only the sandbox has been exercised.** Paddle's review of the production domain was still pending
+> on 2026-12-10, and Paddle takes no live payment before it approves the domain, so the live account
+> has not been tried. Start in the sandbox.
+
+### Sandbox and live accounts
+
+Paddle keeps two separate accounts, each with its own dashboard, products, prices, keys and secrets:
+
+| Account | API | `{PREFIX}_PADDLE_ENVIRONMENT` | API key prefix |
+|---|---|---|---|
+| Sandbox, for development and tests | `https://sandbox-api.paddle.com` | `sandbox` | `pdl_sdbx_` |
+| Live, for real sales | `https://api.paddle.com` | `production` | `pdl_live_` |
+
+Every step below is done once in the sandbox, and again in the live account when the app goes live.
+Paddle's dashboard has no commands, and its menus may be named differently from the names used here.
+
+1. **Products and prices.** Create a product for each plan, with a monthly and a yearly recurring
+   price, and one for each one-off product. Note each price id (`pri_…`) for the price map.
+2. **Default payment link.** In the checkout settings, set the default payment link to the app's
+   checkout page and approve that page's domain. Paddle requires a default payment link before it
+   creates transactions; the package then sends `{PREFIX}_PADDLE_CHECKOUT_URL` as each transaction's
+   `checkout.url`, which must be on an approved domain too.
+3. **API key.** Under developer tools, create a server-side API key. Its prefix names its account,
+   and registration fails when it does not match `{PREFIX}_PADDLE_ENVIRONMENT`. Grant it only what the
+   package calls: transactions (write), subscriptions (write, which also reads one), customers (write,
+   to find or create a first-time customer by email), customer portal sessions (write) and prices
+   (read). Anything more is what a leaked key could do. It goes in `{PREFIX}_PADDLE_API_KEY`.
+4. **Notification destination.** Under developer tools, create a notification destination at the
+   app's webhook endpoint (the route that hands the request to the package), subscribed to every
+   `subscription.*` event and to `transaction.completed`, which carries one-off purchases. Copy its
+   secret key into `{PREFIX}_PADDLE_WEBHOOK_SECRET`: it verifies the `Paddle-Signature` header and
+   also keys the proof of the app's reference.
+5. **Client-side token.** Create a client-side token for the app's checkout page. It is public by
+   Paddle's design: it goes to the page, never to the package's settings.
+
+### The price and coupon maps
+
+`{PREFIX}_PADDLE_PRICE_IDS` maps the app's codes to Paddle's price ids, comma-separated: a plan as
+`code:monthlyPriceId:yearlyPriceId`, a one-off product as `code:priceId`. Codes are matched without
+regard to case.
+
+```text
+starter:pri_01starter_monthly:pri_01starter_yearly,growth:pri_01growth_monthly:pri_01growth_yearly,ebook:pri_01ebook
+```
+
+The optional `{PREFIX}_PADDLE_COUPON_IDS` maps the app's coupon codes to Paddle discount ids, as
+`code:discountId` entries, comma-separated. In either map, a code or an id given twice fails
+registration, and so does a plan code the app requires that the price map lacks.
+
+### The app's checkout page
+
+Paddle serves no checkout page: a transaction's checkout link is the app's own page with the
+transaction's id in `_ptxn` (`https://app.example/checkout?_ptxn=txn_…`). That page must:
+
+1. load Paddle.js from `https://cdn.paddle.com/paddle/v2/paddle.js`;
+2. in the sandbox, call `Paddle.Environment.set("sandbox")` before initializing;
+3. call `Paddle.Initialize({ token: "<client-side token>" })`, which opens the transaction named by
+   `_ptxn`. Paddle.js opens it only while it initializes: to open it again on the same page, call
+   `Paddle.Checkout.open({ transactionId })`.
+
+Paddle.js reports nothing when it opens nothing (a domain Paddle has not approved, or a token of the
+other account), so a page that gets no `checkout.loaded` event in time should treat the checkout as
+failed (Heimdall's page waited 20 seconds).
+
+### The checkout page's Content-Security-Policy
+
+The checkout page needs these sources in addition to the app's own policy:
+
+| Directive | Sources |
+|---|---|
+| `script-src` | `https://cdn.paddle.com` (Paddle.js) |
+| `style-src` | `https://cdn.paddle.com` (its stylesheet) |
+| `frame-src` | `https://buy.paddle.com` and `https://sandbox-buy.paddle.com` (the checkout's frame) |
+| `connect-src` | `https://*.paddle.com` |
+| `img-src` | `https://*.paddle.com` |
+
+Heimdall served them on its checkout document only, so every other page kept the stricter policy. The
+list is the one Heimdall's checkout used in the sandbox; add any source the browser console reports as
+blocked.
+
 ## Testing
 
 To work on the package itself, clone it from Forgejo:
@@ -147,6 +227,9 @@ Every test carries a `Category` trait, so each kind can be run on its own:
 | Unit | `dotnet test src/ArturRios.Billing.Paddle.sln --filter "Category=Unit"` |
 | Functional | `dotnet test src/ArturRios.Billing.Paddle.sln --filter "Category=Functional"` |
 
+CI runs `ci/coverage.sh`, which first runs `ci/test.sh` (format check, Release build, no test without a
+category), then every test once with coverage; [CONTRIBUTING.md](CONTRIBUTING.md) has the details.
+
 The suite covers unit and functional tests: the functional test runs the end-to-end webhook path on
 a minimal ASP.NET Core test host, and the conformance kit runs against the stubbed Paddle API. Every
 use case is expected to ship with its tests before its pull request is opened.
@@ -155,7 +238,7 @@ use case is expected to ship with its tests before its pull request is opened.
 
 | Milestone | Delivers | Depends on | Issues | Status |
 |---|---|---|---|---|
-| [M-01 — Foundation](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/milestone/109) | The repository, solution, test project wired to the conformance kit, CI scripts, `yggdrasil.yml` and documentation site. | — | 1 | 0 / 1 closed |
+| [M-01 — Foundation](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/milestone/109) | The repository, solution, test project wired to the conformance kit, CI scripts, `yggdrasil.yml` and documentation site. | — | 1 | 1 / 1 closed |
 | [M-02 — Registration and checkouts](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/milestone/110) | An app can register the provider and sell through a checkout: start one, read its state, and cancel it. | M-01 | 4 | 0 / 4 closed |
 | [M-03 — Webhooks](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/milestone/111) | The provider reads its signed webhooks into neutral subscription and purchase events. | M-01, M-02 | 1 | 0 / 1 closed |
 | [M-04 — Subscription management](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/milestone/112) | An app can change a subscription's plan or quantity, cancel it, and ask whether the provider canceled it. | M-01, M-02 | 4 | 0 / 4 closed |
@@ -170,7 +253,7 @@ view.
 
 | Issue | Work | Spec | Status |
 |---|---|---|---|
-| [#1](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/1) | Project scaffold and initial infrastructure | [Operations & Infrastructure](docs/requirements/Operations%20%26%20Infrastructure%20Document.md) | open |
+| [#1](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/1) | Project scaffold and initial infrastructure | [Operations & Infrastructure](docs/requirements/Operations%20%26%20Infrastructure%20Document.md) | done |
 
 ### M-02 — Registration and checkouts
 
@@ -207,7 +290,8 @@ view.
 
 One use case = one branch = one issue = one pull request. The full process — branch naming, issue
 status lifecycle, the testing gate, and the Definition of Done — is in the [Development Workflow
-Document](docs/requirements/Development%20Workflow%20Document.md).
+Document](docs/requirements/Development%20Workflow%20Document.md); building, testing and releasing are
+in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 The home of this repository is Forgejo, at
 https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle. A GitHub mirror, when there is one,
@@ -221,8 +305,7 @@ published to nuget.org as `ArturRios.Billing.Paddle` by the owner's version tag.
 
 ## Legal Details
 
-This project is licensed under the Artur Rios Attribution License, whose `LICENSE` file arrives with
-the foundation issue. It is free and open source: you may view, use, fork, modify, and extend it,
+This project is licensed under the [Artur Rios Attribution License](LICENSE). It is free and open source: you may view, use, fork, modify, and extend it,
 provided you credit the author, Artur Rios, with a link to
 [artur-rios.tech](https://artur-rios.tech) or
 [github.com/artur-rios](https://github.com/artur-rios).
