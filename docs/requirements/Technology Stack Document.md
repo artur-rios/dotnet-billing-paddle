@@ -34,7 +34,7 @@ when the foundation issue adds the package, and written here then.
 | Concern | Choice | Notes |
 | --- | --- | --- |
 | Runtime / framework | **.NET 10** | Targeted as `net10.0`, like every `ArturRios.*` library. |
-| SDK | **.NET SDK 10.0.404** | The version of the CI image `mcr.microsoft.com/dotnet/sdk:10.0.404`. |
+| SDK | **.NET SDK 10.0.405** | The version of the CI image `mcr.microsoft.com/dotnet/sdk:10.0.405`. |
 | Language | **C#, `LangVersion` `latest`** | Tracks the newest language version the SDK supports, as in `dotnet-jwt`. |
 | Language features | Nullable reference types on; XML documentation file generated | Project-wide, so every public member is documented in the package. |
 
@@ -105,9 +105,9 @@ canonical list of the tools and versions.
 | --- | --- | --- | --- |
 | Test framework | xunit.v3.mtp-off | `4.0.4` | `[Fact]`, `[Theory]` and `[Trait("Category", …)]`. |
 | Test runner | xunit.runner.visualstudio | `4.0.2` | Runs the suite under `dotnet test`. |
-| Test SDK | Microsoft.NET.Test.Sdk | `18.12.0` | The `dotnet test` host. |
+| Test SDK | Microsoft.NET.Test.Sdk | `18.13.0` | The `dotnet test` host. |
 | Coverage | coverlet.collector | `10.1.1` | Collects coverage in `ci/coverage.sh`. |
-| Coverage report | ReportGenerator (`dotnet-reportgenerator-globaltool`) | `5.6.0` | The HTML report the docs site serves. |
+| Coverage report | ReportGenerator (`dotnet-reportgenerator-globaltool`) | `5.6.5` | The HTML report the docs site serves. |
 | Conformance | ArturRios.Billing.Testing | `0.4.0` | The contract tests, run against the stubbed Paddle API. |
 | Test doubles | `PaddleStub`, ported from Heimdall, on a stub `HttpMessageHandler` | — | Answers Paddle's API in tests; no mocking library. |
 | Webhook test host | Microsoft.AspNetCore.TestHost | `10.0.16` | The minimal ASP.NET Core host of the Functional end-to-end webhook test. |
@@ -119,7 +119,7 @@ canonical list of the tools and versions.
 | Category | Package / Tool | Version |
 | --- | --- | --- |
 | Platform | .NET (`net10.0`) | `10` |
-| SDK | .NET SDK | `10.0.404` |
+| SDK | .NET SDK | `10.0.405` |
 | Language | C# | `latest` |
 | First-party | ArturRios.Billing | `0.3.0` |
 | First-party | ArturRios.Billing.Testing | `0.4.0` |
@@ -130,8 +130,8 @@ canonical list of the tools and versions.
 | Shared framework | System.Security.Cryptography | .NET 10 shared framework |
 | Testing | xunit.v3.mtp-off | `4.0.4` |
 | Testing | xunit.runner.visualstudio | `4.0.2` |
-| Testing | Microsoft.NET.Test.Sdk | `18.12.0` |
+| Testing | Microsoft.NET.Test.Sdk | `18.13.0` |
 | Testing | coverlet.collector | `10.1.1` |
-| Testing | ReportGenerator | `5.6.0` |
+| Testing | ReportGenerator | `5.6.5` |
 | Testing | Microsoft.AspNetCore.TestHost | `10.0.16` |
-| CI image | `mcr.microsoft.com/dotnet/sdk` | `10.0.404` |
+| CI image | `mcr.microsoft.com/dotnet/sdk` | `10.0.405` |
