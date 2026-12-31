@@ -568,4 +568,139 @@ public sealed class PaddleClientTests
         var request = Assert.Single(stub.Requests);
         Assert.Equal(("/transactions/txn%20fake%2F0001%3Fstatus%3Dpaid%26x%23y", ""), (request.Path, request.Query));
     }
+
+    [Fact]
+    public async Task GivenATransaction_WhenItIsCanceled_ThenItsStatusIsPatchedToCanceled()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "canceled", CustomerId));
+
+        // When
+        var result = await stub.Client().CancelCheckoutAsync(TransactionId, Token);
+
+        // Then (FR-CK-18)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(CheckoutCancellationStates.Canceled, result.Value!.State);
+        Assert.Null(result.Value.ExpiresAt);
+
+        // And: one PATCH /transactions/{id} that sets the status and nothing else
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Patch, s_transactionPath, ""), (request.Method, request.Path, request.Query));
+        Assert.StartsWith("application/json", request.Headers["Content-Type"]);
+        var body = Body(stub);
+        Assert.Equal("canceled", body.GetProperty("status").GetString());
+        Assert.Single(body.EnumerateObject());
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\"}}")]
+    public async Task GivenA2xxInJson_WhenATransactionIsCanceled_ThenItIsCanceledWhateverTheAnswerHolds(string answer)
+    {
+        // Given: the cancel asks for nothing back; Paddle's 2xx is its word that the status was set
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Client().CancelCheckoutAsync(TransactionId, Token);
+
+        // Then (FR-CL-01)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(CheckoutCancellationStates.Canceled, result.Value!.State);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("{\"data\":")]
+    public async Task GivenA2xxThatIsNotJson_WhenATransactionIsCanceled_ThenItIsUnavailable(string answer)
+    {
+        // Given: an answer that is not Paddle's
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Client().CancelCheckoutAsync(TransactionId, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal((BillingOutcomes.Unavailable, null, null), (result.Outcome, result.ErrorCode, result.Value));
+    }
+
+    [Fact]
+    public async Task GivenPaddleRefusesOrFails_WhenATransactionIsCanceled_ThenTheOutcomeIsTheClients()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.BadRequest,
+            PaddleStub.Error("transaction_immutable"));
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.NotFound,
+            PaddleStub.Error("not_found"));
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.TooManyRequests,
+            PaddleStub.Error("too_many_requests"));
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.BadRequest, "Bad Request",
+            "text/plain");
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.InternalServerError);
+        stub.Handler.AnswerTimeout(HttpMethod.Patch, s_transactionPath);
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Patch, s_transactionPath);
+        var client = stub.Client();
+
+        // When
+        var immutable = await client.CancelCheckoutAsync(TransactionId, Token);
+        var unknown = await client.CancelCheckoutAsync(TransactionId, Token);
+        var limited = await client.CancelCheckoutAsync(TransactionId, Token);
+        var refused = await client.CancelCheckoutAsync(TransactionId, Token);
+        var failed = await client.CancelCheckoutAsync(TransactionId, Token);
+        var timedOut = await client.CancelCheckoutAsync(TransactionId, Token);
+        var unreachable = await client.CancelCheckoutAsync(TransactionId, Token);
+
+        // Then (FR-CL-02 – FR-CL-05, FR-CK-20)
+        Assert.Equal((BillingOutcomes.Rejected, "transaction_immutable"), (immutable.Outcome, immutable.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (unknown.Outcome, unknown.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, "too_many_requests"), (limited.Outcome, limited.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, null), (refused.Outcome, refused.ErrorCode));
+        Assert.Equal(BillingOutcomes.Unavailable, failed.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreachable.Outcome);
+        Assert.All(new[] { immutable, unknown, limited, refused, failed, timedOut, unreachable },
+            result => Assert.Null(result.Value));
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenATransactionIsCanceled_ThenTheIdIsEscaped()
+    {
+        // Given
+        const string id = "txn fake/0001?status=paid&x#y";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, PaddleStub.TransactionPath(id), HttpStatusCode.OK,
+            PaddleStub.Transaction(id, "canceled"));
+
+        // When
+        var result = await stub.Client().CancelCheckoutAsync(id, Token);
+
+        // Then: one path segment, and no query
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal(("/transactions/txn%20fake%2F0001%3Fstatus%3Dpaid%26x%23y", ""), (request.Path, request.Query));
+    }
+
+    [Theory]
+    [InlineData("txn_fake_0001", true)]
+    [InlineData("...", true)]
+    [InlineData(".txn", true)]
+    [InlineData("txn.", true)]
+    [InlineData("a/../b", true)]
+    [InlineData("%2E%2E", true)]
+    [InlineData(" ", true)]
+    [InlineData("", false)]
+    [InlineData(".", false)]
+    [InlineData("..", false)]
+    public void GivenAnId_WhenItIsAskedWhetherItIsOneSegment_ThenOnlyTheEmptyAndTheDotSegmentsAreNot(string id,
+        bool expected)
+    {
+        // Then: escaped, every id is one segment of a path, but the empty one, which names the collection, and the
+        // two an address resolves away, which name the collection and what is above it
+        Assert.Equal(expected, PaddleClient.IsOneSegment(id));
+    }
 }

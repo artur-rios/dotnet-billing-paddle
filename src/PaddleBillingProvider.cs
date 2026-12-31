@@ -137,9 +137,66 @@ public sealed class PaddleBillingProvider : IBillingProvider
         return Client.GetCheckoutStateAsync(checkoutId, cancellationToken);
     }
 
-    /// <inheritdoc />
-    public Task<BillingResult<CheckoutCancellation>> CancelCheckoutAsync(string checkoutId, string idempotencyKey,
-        CancellationToken cancellationToken) => throw new NotSupportedException("UC-04 cancels a checkout.");
+    /// <summary>
+    ///     Cancels a checkout the app no longer wants paid: reads its Paddle transaction and, while it is still open
+    ///     (<c>draft</c> or <c>ready</c>), sets its status to <c>canceled</c>.
+    /// </summary>
+    /// <remarks>
+    ///     A repeat changes nothing again: the transaction is read canceled, and no second request is sent to cancel
+    ///     it. Paddle documents no expiry for a transaction, so a cancel never ends AlreadyExpired or NotCancelable.
+    /// </remarks>
+    /// <param name="checkoutId">
+    ///     The checkout's id, which is its transaction's: the <see cref="CheckoutSession.Id" /> the checkout started
+    ///     with.
+    /// </param>
+    /// <param name="idempotencyKey">The app's key, checked and not sent: Paddle takes none.</param>
+    /// <param name="cancellationToken">The caller's token; cancelling it is the only way the call throws.</param>
+    /// <returns>
+    ///     Ok with Canceled when the transaction was open and Paddle canceled it, or was canceled already; Ok with
+    ///     AlreadyPaid, nothing changed, when it is <c>billed</c>, <c>paid</c>, <c>completed</c> or
+    ///     <c>past_due</c>. Rejected with a <see cref="BillingErrorCodes" /> code, Paddle not called, for a missing or
+    ///     over-long key; Rejected with no code, Paddle not called, for an id that is empty, <c>.</c> or <c>..</c>,
+    ///     which names no transaction; Rejected with Paddle's error code when Paddle refuses the read, as it does an
+    ///     id it does not know, or the cancel, as it does for a transaction it created for a subscription.
+    ///     Unavailable when Paddle fails, times out or cannot be reached, and for a transaction in any other status,
+    ///     which is logged and never guessed.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="checkoutId" /> is null.</exception>
+    public async Task<BillingResult<CheckoutCancellation>> CancelCheckoutAsync(string checkoutId,
+        string idempotencyKey, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(checkoutId);
+
+        if (IdempotencyKeys.Validate(idempotencyKey) is { } keyRefused)
+        {
+            return BillingResult<CheckoutCancellation>.Rejected(keyRefused);
+        }
+
+        // Such an id's address is the list of transactions or the API's root, not a transaction: nothing is asked
+        // of it, least of all a change. It is refused with no code: none is Paddle's, and the contract has none.
+        if (!PaddleClient.IsOneSegment(checkoutId))
+        {
+            return BillingResult<CheckoutCancellation>.Rejected(null);
+        }
+
+        var read = await Client.GetCheckoutStateAsync(checkoutId, cancellationToken);
+
+        if (read.Outcome != BillingOutcomes.Ok)
+        {
+            return Failed<CheckoutStatus, CheckoutCancellation>(read);
+        }
+
+        return read.Value!.State switch
+        {
+            CheckoutStates.Paid => Ended(CheckoutCancellationStates.AlreadyPaid),
+            CheckoutStates.Canceled => Ended(CheckoutCancellationStates.Canceled),
+            // Open: the read answers a transaction no other state (FR-CK-14).
+            _ => await Client.CancelCheckoutAsync(checkoutId, cancellationToken)
+        };
+
+        static BillingResult<CheckoutCancellation> Ended(CheckoutCancellationStates state) =>
+            BillingResult<CheckoutCancellation>.Ok(new CheckoutCancellation(state));
+    }
 
     /// <inheritdoc />
     public Task<BillingResult<bool>> ChangePlanAsync(string subscriptionId, string planCode, BillingCycles cycle,

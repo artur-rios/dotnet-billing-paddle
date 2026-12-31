@@ -22,127 +22,13 @@ public static class PaddleConformanceTests
     public sealed class Settings : SettingsConformance<PaddleFixture>;
 
     /// <summary>
-    ///     UC-02's part of the checkout suite. <c>CheckoutConformance&lt;PaddleFixture&gt;</c> also reads and cancels a
-    ///     checkout, so UC-04 derives it and deletes this class.
+    ///     UC-02 to UC-04: a checkout opens in the embedded style, the declared one, and the hosted style is refused;
+    ///     the library's refusals are answered before any call; a customer's email reaches Paddle; every transaction
+    ///     status maps to its declared state and no other is guessed; and a cancel ends Canceled for an open
+    ///     checkout and AlreadyPaid for a paid one. The checks for a provider that cannot cancel a checkout, and for
+    ///     an expired checkout, are moot by the declaration: Paddle cancels a transaction, and expires none.
     /// </summary>
-    public sealed class StartingACheckout : ConformanceSuite<PaddleFixture>
-    {
-        [Fact]
-        public Task GivenTheDeclaredEmbeddedStyle_WhenTheKitStartsACheckout_ThenTheSessionCarriesAUrl() =>
-            CheckAsync(async check =>
-            {
-                Assert.Equal(CheckoutStyles.Embedded, Assert.Single(check.Capabilities.Styles));
-
-                foreach (var request in new[] { Subscription(check), Purchase(check) })
-                {
-                    check.Stub.Answer(ProviderOperations.CreateCheckout, StubAnswer.Ok());
-
-                    var result = await StartAsync(check, request);
-
-                    Assert.Equal(BillingOutcomes.Ok, result.Outcome);
-                    Assert.Equal(CheckoutStyles.Embedded, result.Value!.Style);
-                    Assert.NotNull(result.Value.Url);
-                }
-
-                Assert.Equal(2, check.Stub.Calls.Count);
-            });
-
-        [Fact]
-        public Task GivenTheUndeclaredHostedStyle_WhenTheKitStartsACheckout_ThenItIsRejectedBeforeAnyStubCall() =>
-            CheckAsync(check => RefusedBeforeAnyStubCallAsync(check,
-                Subscription(check) with { Style = CheckoutStyles.Hosted }, BillingErrorCodes.StyleNotSupported));
-
-        [Fact]
-        public Task GivenACouponTheCouponMapLacks_WhenTheKitStartsACheckout_ThenItIsRejectedBeforeAnyStubCall() =>
-            CheckAsync(check => RefusedBeforeAnyStubCallAsync(check,
-                Subscription(check) with { CouponCode = "kit-coupon-of-no-map" }, BillingErrorCodes.UnknownCoupon));
-
-        [Fact]
-        public Task GivenAReferenceOf201Characters_WhenTheKitStartsACheckout_ThenItIsRejectedBeforeAnyStubCall() =>
-            CheckAsync(check => RefusedBeforeAnyStubCallAsync(check,
-                Subscription(check) with
-                {
-                    Reference = Reference(check).PadRight(CheckoutRequestValidator.MaxReferenceLength + 1, 'r')
-                }, BillingErrorCodes.ReferenceTooLong));
-
-        [Fact]
-        public Task GivenAQuantityOfZero_WhenTheKitStartsACheckout_ThenItIsRejectedBeforeAnyStubCall() =>
-            CheckAsync(check => RefusedBeforeAnyStubCallAsync(check, Subscription(check) with { Quantity = 0 },
-                BillingErrorCodes.QuantityInvalid));
-
-        [Fact]
-        public Task GivenCodesThePriceMapLacks_WhenTheKitStartsACheckout_ThenTheyAreRejectedBeforeAnyStubCall() =>
-            CheckAsync(async check =>
-            {
-                await RefusedBeforeAnyStubCallAsync(check, Subscription(check) with { Code = "kit-plan-of-no-map" },
-                    BillingErrorCodes.UnknownPlan);
-                await RefusedBeforeAnyStubCallAsync(check, Purchase(check) with { Code = "kit-product-of-no-map" },
-                    BillingErrorCodes.UnknownProduct);
-            });
-
-        [Fact]
-        public Task GivenAMalformedCustomerEmail_WhenTheKitStartsACheckout_ThenItIsRejectedBeforeAnyStubCall() =>
-            CheckAsync(check => RefusedBeforeAnyStubCallAsync(check,
-                Subscription(check) with { CustomerEmail = "kit-mailbox-with-no-at" }, BillingErrorCodes.EmailInvalid));
-
-        [Fact]
-        public Task GivenACustomerEmailAndNoCustomerId_WhenTheKitStartsACheckout_ThenTheEmailReachesTheStub() =>
-            CheckAsync(async check =>
-            {
-                const string email = "kit-mailbox@kit.example";
-                check.Stub.Answer(ProviderOperations.CreateCheckout, StubAnswer.Ok());
-
-                var result = await StartAsync(check, Subscription(check) with { CustomerEmail = email });
-
-                Assert.Equal(BillingOutcomes.Ok, result.Outcome);
-                Assert.NotEmpty(check.Stub.Calls);
-                Assert.All(check.Stub.Calls, call =>
-                    Assert.Equal((ProviderOperations.CreateCheckout, email), (call.Operation, call.CustomerEmail)));
-            });
-    }
-
-    /// <summary>
-    ///     UC-03's part of the checkout suite: a checkout's status maps to its declared neutral state, and one the
-    ///     declaration does not list is never guessed. UC-04 derives <c>CheckoutConformance&lt;PaddleFixture&gt;</c>
-    ///     and deletes this class with <see cref="StartingACheckout" />.
-    /// </summary>
-    public sealed class ReadingACheckoutsState : ConformanceSuite<PaddleFixture>
-    {
-        [Fact]
-        public Task GivenEveryDeclaredCheckoutStatus_WhenTheKitReadsACheckout_ThenItMapsToItsDeclaredState() =>
-            CheckAsync(async check =>
-            {
-                Assert.Equal(["draft", "ready", "billed", "paid", "completed", "past_due", "canceled"],
-                    check.Capabilities.CheckoutStatuses.Select(status => status.RawStatus));
-
-                foreach (var status in check.Capabilities.CheckoutStatuses)
-                {
-                    check.Stub.Answer(ProviderOperations.GetCheckoutState, StubAnswer.Status(status.RawStatus));
-
-                    var result = await ReadAsync(check);
-
-                    Assert.Equal(BillingOutcomes.Ok, result.Outcome);
-                    Assert.Equal((status.State, status.RawStatus), (result.Value!.State, result.Value.RawStatus));
-                }
-
-                Assert.Equal(Enumerable.Repeat(ProviderOperations.GetCheckoutState, 7),
-                    check.Stub.Calls.Select(call => call.Operation));
-            });
-
-        [Fact]
-        public Task GivenAStatusTheDeclarationDoesNotList_WhenTheKitReadsACheckout_ThenItIsUnavailable() =>
-            CheckAsync(async check =>
-            {
-                var undeclared = $"kit_status_{check.Sentinels.Tag}";
-                Assert.DoesNotContain(check.Capabilities.CheckoutStatuses, status => status.RawStatus == undeclared);
-                check.Stub.Answer(ProviderOperations.GetCheckoutState, StubAnswer.Status(undeclared));
-
-                var result = await ReadAsync(check);
-
-                Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
-                Assert.Equal(ProviderOperations.GetCheckoutState, Assert.Single(check.Stub.Calls).Operation);
-            });
-    }
+    public sealed class Checkout : CheckoutConformance<PaddleFixture>;
 
     /// <summary>
     ///     UC-02's part of the reference proof suite. <c>ReferenceProofConformance&lt;PaddleFixture&gt;</c> also reads
@@ -169,8 +55,8 @@ public static class PaddleConformanceTests
     }
 
     /// <summary>
-    ///     UC-02's and UC-03's part of the result suite. <c>BillingResultConformance&lt;PaddleFixture&gt;</c> calls
-    ///     all nine operations, so UC-10 derives it and deletes this class.
+    ///     UC-02's, UC-03's and UC-04's part of the result suite. <c>BillingResultConformance&lt;PaddleFixture&gt;</c>
+    ///     calls all nine operations, so UC-10 derives it and deletes this class.
     /// </summary>
     public sealed class AnsweringACheckout : ConformanceSuite<PaddleFixture>
     {
@@ -280,6 +166,70 @@ public static class PaddleConformanceTests
                     Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
                 }
             });
+
+        [Fact]
+        public Task GivenTheStubAnswersOk_WhenTheKitCancelsACheckout_ThenItIsOkWithACancellation() =>
+            CheckAsync(async check =>
+            {
+                Assert.True(check.Capabilities.CanCancelCheckout);
+                check.Stub.Answer(ProviderOperations.CancelCheckout, StubAnswer.Ok());
+
+                var result = await CancelAsync(check);
+
+                Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+                Assert.Equal(CheckoutCancellationStates.Canceled, result.Value!.State);
+                Assert.NotEmpty(check.Stub.Calls);
+                Assert.All(check.Stub.Calls, call => Assert.Equal(ProviderOperations.CancelCheckout, call.Operation));
+            });
+
+        [Fact]
+        public Task GivenTheStubRefusesWithACode_WhenTheKitCancelsACheckout_ThenItIsRejectedWithThatCode() =>
+            CheckAsync(async check =>
+            {
+                var code = $"kit_refused_{check.Sentinels.Tag}";
+                check.Stub.Answer(ProviderOperations.CancelCheckout, StubAnswer.ClientError(code));
+
+                var result = await CancelAsync(check);
+
+                Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+            });
+
+        [Fact]
+        public Task GivenTheStubFailsInEveryWay_WhenTheKitCancelsACheckout_ThenItIsUnavailableAndNeverThrows() =>
+            CheckAsync(async check =>
+            {
+                StubAnswer[] failures =
+                [
+                    StubAnswer.ServerError(), StubAnswer.Timeout(), StubAnswer.NetworkFailure(),
+                    StubAnswer.NotWhatWasAsked()
+                ];
+
+                foreach (var failure in failures)
+                {
+                    check.Stub.Answer(ProviderOperations.CancelCheckout, failure);
+
+                    var result = await CancelAsync(check);
+
+                    Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+                }
+            });
+
+        [Fact]
+        public Task GivenAMissingOrOverLongKey_WhenTheKitCancelsACheckout_ThenItIsRejectedBeforeAnyStubCall() =>
+            CheckAsync(async check =>
+            {
+                var id = check.Sentinels.Next(SentinelKinds.CheckoutId);
+                var tooLong = check.Sentinels.Next(SentinelKinds.Key).PadRight(IdempotencyKeys.MaxLength + 1, 'k');
+
+                var missing = await check.Provider.CancelCheckoutAsync(id, "", check.CancellationToken);
+                var overLong = await check.Provider.CancelCheckoutAsync(id, tooLong, check.CancellationToken);
+
+                Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyMissing),
+                    (missing.Outcome, missing.ErrorCode));
+                Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyTooLong),
+                    (overLong.Outcome, overLong.ErrorCode));
+                Assert.Empty(check.Stub.Calls);
+            });
     }
 
     // The checkouts the kit opens: a subscription to the catalog plan, monthly, and a one-off purchase of the catalog
@@ -299,11 +249,9 @@ public static class PaddleConformanceTests
     private static Task<BillingResult<CheckoutStatus>> ReadAsync(CheckContext check) =>
         check.Provider.GetCheckoutStateAsync(check.Sentinels.Next(SentinelKinds.CheckoutId), check.CancellationToken);
 
-    private static async Task RefusedBeforeAnyStubCallAsync(CheckContext check, CheckoutRequest request, string code)
-    {
-        var result = await StartAsync(check, request);
-
-        Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
-        Assert.Empty(check.Stub.Calls);
-    }
+    // A cancel of a checkout the stub was never told of, under an id and a key of the check's own, which no log line
+    // may carry.
+    private static Task<BillingResult<CheckoutCancellation>> CancelAsync(CheckContext check) =>
+        check.Provider.CancelCheckoutAsync(check.Sentinels.Next(SentinelKinds.CheckoutId),
+            check.Sentinels.Next(SentinelKinds.Key), check.CancellationToken);
 }
