@@ -60,6 +60,13 @@ namespace ArturRios.Billing.Paddle.Tests.Support;
 ///         is a quantity change's while that change's answer waits, the read of a subscription's state while that
 ///         read's answer waits, and a plan change's otherwise.
 ///     </para>
+///     <para>
+///         An Ok answer queued for a portal session accepts it, whatever customer the request names: the stub
+///         answers a session of that customer, with the general overview address
+///         (<see cref="PortalOverviewUrl" />) and the links of each subscription the request named. The request's
+///         path alone says it is a portal session's: one under a customer's id, where the list of customers itself
+///         is searched and added to by a checkout.
+///     </para>
 /// </remarks>
 public sealed class PaddleStub : IBillingProviderStub, IDisposable
 {
@@ -83,8 +90,25 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     /// <summary>The seats of that subscription.</summary>
     public const int SubscriptionQuantity = 3;
 
+    /// <summary>
+    ///     The customer portal the stub's sessions open: made up, at the address of the sandbox's portal.
+    /// </summary>
+    public const string PortalUrl = "https://sandbox-customer-portal.paddle.com/cpl_fake_stub";
+
+    /// <summary>The temporary token the stub's portal links carry: made up, and none of Paddle's.</summary>
+    public const string PortalToken = "pga_fake_stub_token";
+
+    /// <summary>
+    ///     The general overview address of the stub's portal sessions, as Paddle writes one: the portal, the page,
+    ///     and the token that lets its holder in.
+    /// </summary>
+    public const string PortalOverviewUrl = $"{PortalUrl}?action=overview&token={PortalToken}";
+
     // What follows a subscription's id in the address it is canceled at.
     private const string CancelSegment = "/cancel";
+
+    // What follows a customer's id in the address a portal session is created at.
+    private const string PortalSessionsSegment = "/portal-sessions";
 
     // The customer of the events the stub writes for the kit, which names none.
     private const string EventCustomerId = "ctm_fake_stub_of_an_event";
@@ -156,6 +180,13 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     /// </summary>
     public static string SubscriptionCancelPath(string id) => $"{SubscriptionPath(id)}{CancelSegment}";
 
+    /// <summary>
+    ///     Where a customer's portal session is created, as the request's address carries it: the customer's id
+    ///     escaped, then <c>/portal-sessions</c>.
+    /// </summary>
+    public static string PortalSessionsPath(string customerId) =>
+        $"{CustomersPath}/{Uri.EscapeDataString(customerId)}{PortalSessionsSegment}";
+
     /// <summary>Starts a stub for one test.</summary>
     public static PaddleStub Start() => new();
 
@@ -178,7 +209,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         if (operation is not (ProviderOperations.CreateCheckout or ProviderOperations.GetCheckoutState
             or ProviderOperations.CancelCheckout or ProviderOperations.ChangePlan
             or ProviderOperations.ChangeQuantity or ProviderOperations.CancelSubscription
-            or ProviderOperations.GetSubscriptionState))
+            or ProviderOperations.GetSubscriptionState or ProviderOperations.CreatePortalSession))
         {
             throw new NotSupportedException(
                 $"{UseCaseOf(operation)} adds the stub's route for {operation}; the stub has none yet.");
@@ -323,6 +354,33 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         ? PaddleEvents.SubscriptionData(id, scheduledAction: "cancel", scheduledAt: PaddleEvents.PeriodEndsAt)
         : PaddleEvents.SubscriptionData(id, "canceled", periodEndsAt: null));
 
+    /// <summary>
+    ///     A customer portal session as Paddle answers the one it created: the customer, the general overview
+    ///     address, and, for each subscription the request named, that subscription's own links. Every link carries
+    ///     the session's temporary token.
+    /// </summary>
+    public static string PortalSession(string customerId, IEnumerable<string>? subscriptionIds = null,
+        string overviewUrl = PortalOverviewUrl, string id = "cpls_fake_0001") => Data(
+        new Dictionary<string, object?>
+        {
+            ["id"] = id,
+            ["customer_id"] = customerId,
+            ["urls"] = new Dictionary<string, object?>
+            {
+                ["general"] = new Dictionary<string, object?> { ["overview"] = overviewUrl },
+                ["subscriptions"] = (subscriptionIds ?? []).Select(subscriptionId =>
+                    new Dictionary<string, object?>
+                    {
+                        ["id"] = subscriptionId,
+                        ["cancel_subscription"] = PortalLink("cancel_subscription", subscriptionId),
+                        ["update_subscription_payment_method"] =
+                            PortalLink("update_subscription_payment_method", subscriptionId),
+                        ["view_subscription"] = PortalLink("view_subscription", subscriptionId)
+                    }).ToList()
+            },
+            ["created_at"] = PaddleEvents.OccurredAt
+        });
+
     /// <summary>A customer as Paddle answers the one it created.</summary>
     public static string Customer(string id, string email) => Data(CustomerEntity(id, email));
 
@@ -380,6 +438,10 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
         return custom;
     }
+
+    // One of a portal session's links to a subscription, as Paddle writes it: the page, the subscription, the token.
+    private static string PortalLink(string action, string subscriptionId) =>
+        $"{PortalUrl}?action={action}&subscription_id={Uri.EscapeDataString(subscriptionId)}&token={PortalToken}";
 
     private static string Data(object? data) => JsonSerializer.Serialize(new Dictionary<string, object?>
     {
@@ -446,7 +508,8 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     // quantity change's while the kit's answer for one waits, and a plan change's otherwise. The read of whether a
     // subscription is canceled is that same read, and is told apart the same way: it is the state's while the kit's
     // answer for a quantity change does not wait and its own does. A cancellation of a subscription has an address
-    // of its own.
+    // of its own, and so has the creation of a customer's portal session, under that customer's id: the list of
+    // customers itself is a checkout's.
     private ProviderOperations? OperationOf(HttpMethod method, string path) => (method.Method, path) switch
     {
         ("POST", TransactionsPath) => ProviderOperations.CreateCheckout,
@@ -461,6 +524,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
             ProviderOperations.GetSubscriptionState,
         ("GET" or "PATCH", _) when SubscriptionIdIn(path) is not null => ProviderOperations.ChangePlan,
         ("POST", _) when CancellationIdIn(path) is not null => ProviderOperations.CancelSubscription,
+        ("POST", _) when PortalCustomerIdIn(path) is not null => ProviderOperations.CreatePortalSession,
         _ => null
     };
 
@@ -479,6 +543,13 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     private static string? CancellationIdIn(string path) => path.EndsWith(CancelSegment, StringComparison.Ordinal)
         ? SubscriptionIdIn(path[..^CancelSegment.Length])
         : null;
+
+    // The id of the customer a path creates a portal session for (/customers/{id}/portal-sessions); null for any
+    // other path.
+    private static string? PortalCustomerIdIn(string path) =>
+        path.EndsWith(PortalSessionsSegment, StringComparison.Ordinal)
+            ? IdIn(path[..^PortalSessionsSegment.Length], CustomersPath)
+            : null;
 
     // The id a path names as the one segment under a collection, as the request wrote it before escaping it.
     private static string? IdIn(string path, string collection) =>
@@ -521,8 +592,8 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     // transaction's creation for a checkout, which may look for its customer first; the one read for a state; for a
     // cancel, the request that cancels, or the read before it when that read reports a transaction Paddle does not
     // cancel, which no request follows; for a plan change or a quantity change, the request that replaces the
-    // items, after the read; the one request of a subscription's cancellation; and the one read of whether a
-    // subscription is canceled.
+    // items, after the read; the one request of a subscription's cancellation; the one read of whether a
+    // subscription is canceled; and the one request that creates a portal session.
     private void Serve(ProviderOperations operation, Queue<StubAnswer> queue, HttpMethod method, string path,
         string? emailAsked, JsonElement sent)
     {
@@ -577,6 +648,10 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
                 else if (operation == ProviderOperations.GetSubscriptionState)
                 {
                     Stand(method, path, answer);
+                }
+                else if (operation == ProviderOperations.CreatePortalSession)
+                {
+                    Open(method, path, sent);
                 }
                 else if (method == HttpMethod.Get && operation != ProviderOperations.CreateCheckout)
                 {
@@ -645,6 +720,18 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
             scheduledAt: cancelsAt)));
     }
 
+    // Paddle creating a customer portal session: one of the customer the path names, with the general overview
+    // address and the links of each subscription the request named, which is none when the kit asks.
+    private void Open(HttpMethod method, string path, JsonElement sent)
+    {
+        var named = Member(sent, "subscription_ids") is { ValueKind: JsonValueKind.Array } ids
+            ? ids.EnumerateArray().Where(id => id.ValueKind == JsonValueKind.String).Select(id => id.GetString()!)
+            : [];
+
+        Handler.Answer(method, path, HttpStatusCode.Created,
+            PortalSession(PortalCustomerIdIn(path)!, named, id: $"cpls_fake_stub_{++_made:D4}"));
+    }
+
     // Paddle accepting a request of a checkout: the customer with the email asked, if the stub has one; a new
     // customer, or a conflict when the email is taken; and the transaction, opening on the address the request gave.
     private void Accept(HttpMethod method, string path, string? emailAsked, JsonElement sent)
@@ -708,7 +795,6 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     private static string UseCaseOf(ProviderOperations operation) => operation switch
     {
-        ProviderOperations.CreatePortalSession => "UC-09",
         ProviderOperations.GetPrices => "UC-10",
         _ => "A later use case"
     };

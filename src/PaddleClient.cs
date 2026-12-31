@@ -45,7 +45,8 @@ internal sealed record PaddleSubscriptionItem(string PriceId, int Quantity);
 ///         A call that is not Ok is logged as a warning with its method, its path template, the HTTP status and
 ///         Paddle's error code only: never the key, a secret, a body, a reference, an email or a path with its ids
 ///         (FR-CL-09, FR-CL-10). A status the package does not map is logged with the path template too (FR-CK-16,
-///         FR-SU-09).
+///         FR-SU-09). What a call answers is never logged: a portal session's address, which lets its holder into
+///         the customer's billing, least of all.
 ///     </para>
 /// </remarks>
 /// <param name="http">The registration's client.</param>
@@ -61,6 +62,9 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
     private const string TransactionPath = "transactions/{id}";
 
     private const string CustomersPath = "customers";
+
+    // The path a customer's portal session is created at, as it is logged: never with the id.
+    private const string PortalSessionsPath = "customers/{id}/portal-sessions";
 
     private const string SubscriptionsPath = "subscriptions";
 
@@ -329,6 +333,39 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
     }
 
     /// <summary>
+    ///     Creates a customer portal session (<c>POST /customers/{id}/portal-sessions</c>), naming the one
+    ///     subscription in <c>subscription_ids</c> when there is one (FR-PT-01): Paddle then adds that subscription's
+    ///     own links to the session.
+    /// </summary>
+    /// <param name="customerId">
+    ///     Paddle's id of the customer, sent as one escaped path segment: one <see cref="IsOneSegment" /> accepts.
+    /// </param>
+    /// <param name="subscriptionId">
+    ///     Paddle's id of a subscription of the customer's, sent exactly as given; null to name none.
+    /// </param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with the session's general overview address (<c>data.urls.general.overview</c>, FR-PT-02), as Paddle
+    ///     wrote it, whether a subscription was named or not. Unavailable when the answer holds none that is an
+    ///     absolute web address: no other link of the session is answered in its place. The address carries a
+    ///     temporary token that lets its holder into the customer's billing: it is answered, and never logged.
+    /// </returns>
+    public Task<BillingResult<Uri>> CreatePortalSessionAsync(string customerId, string? subscriptionId,
+        CancellationToken cancellationToken)
+    {
+        var body = new Dictionary<string, object?>();
+
+        if (subscriptionId is not null)
+        {
+            body["subscription_ids"] = new[] { subscriptionId };
+        }
+
+        return SendAsync(HttpMethod.Post, $"{CustomersPath}/{Uri.EscapeDataString(customerId)}/portal-sessions",
+            PortalSessionsPath, body, root => WebAddress(Text(root, "data", "urls", "general", "overview")),
+            cancellationToken);
+    }
+
+    /// <summary>
     ///     Whether an id, escaped, is one segment of a path, so that a request for it goes to the one resource it
     ///     names. An empty id leaves the path at its collection; <c>.</c> and <c>..</c>, which escaping leaves as they
     ///     are, are resolved away before a request is sent, to the collection and to what is above it.
@@ -337,12 +374,18 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
     /// <returns>False for an empty id, <c>.</c> and <c>..</c>; true for any other.</returns>
     public static bool IsOneSegment(string id) => id.Length > 0 && id != "." && id != "..";
 
-    // A web address only: on Linux a path such as /checkout parses as an absolute file address.
     private static CheckoutSession? ReadSession(JsonElement root) =>
         Text(root, "data", "id") is { Length: > 0 } id &&
-        Uri.TryCreate(Text(root, "data", "checkout", "url"), UriKind.Absolute, out var url) &&
-        (url.Scheme == Uri.UriSchemeHttps || url.Scheme == Uri.UriSchemeHttp)
+        WebAddress(Text(root, "data", "checkout", "url")) is { } url
             ? CheckoutSession.Embedded(id, url)
+            : null;
+
+    // An address Paddle answered, when it is an absolute web address; null for any other text and for none. A web
+    // address only: on Linux a path such as /checkout parses as an absolute file address.
+    private static Uri? WebAddress(string? text) =>
+        Uri.TryCreate(text, UriKind.Absolute, out var url) &&
+        (url.Scheme == Uri.UriSchemeHttps || url.Scheme == Uri.UriSchemeHttp)
+            ? url
             : null;
 
     // The first customer listed with the email asked and an id. Paddle's filter is exact, and the email is compared

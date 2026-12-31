@@ -420,9 +420,51 @@ public sealed class PaddleBillingProvider : IBillingProvider
         return Client.GetSubscriptionStateAsync(subscriptionId, cancellationToken);
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    ///     Opens Paddle's customer portal for a customer: creates a portal session, naming the subscription when one
+    ///     is given, and answers the session's general overview address.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         The address answered is the general overview's, whether a subscription is named or not: naming one
+    ///         makes Paddle add that subscription's own links to the session, which are not answered.
+    ///     </para>
+    ///     <para>
+    ///         A session is temporary, and its address carries a token that lets whoever holds it into the
+    ///         customer's billing: send the customer to it at once, and neither store it nor log it. The package
+    ///         does neither, and asks Paddle for a new session on every call. The contract gives the operation no
+    ///         idempotency key: a call repeated after a timeout creates another session, which changes nothing of
+    ///         the customer's.
+    ///     </para>
+    /// </remarks>
+    /// <param name="customerId">Paddle's id of the customer.</param>
+    /// <param name="subscriptionId">
+    ///     Paddle's id of a subscription of the customer's, sent to Paddle exactly as given; null to name none.
+    /// </param>
+    /// <param name="cancellationToken">The caller's token; cancelling it is the only way the call throws.</param>
+    /// <returns>
+    ///     Ok with the portal's general overview address, an absolute web address, as Paddle wrote it. Rejected with
+    ///     no code, Paddle not called, for a customer id that is empty, <c>.</c> or <c>..</c>, which names no
+    ///     customer; Rejected with Paddle's error code when Paddle refuses, as it does a customer or a subscription
+    ///     it does not know, or an API key without the permission to create portal sessions. Unavailable when Paddle
+    ///     fails, times out or cannot be reached, and when its answer holds no general overview address.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="customerId" /> is null.</exception>
     public Task<BillingResult<Uri>> CreatePortalSessionAsync(string customerId, string? subscriptionId,
-        CancellationToken cancellationToken) => throw new NotSupportedException("UC-09 opens the customer portal.");
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(customerId);
+
+        // Such an id's address is no customer's portal sessions: an empty id leaves /customers//portal-sessions, "."
+        // resolves to /customers/portal-sessions, and ".." to /portal-sessions, outside the customers altogether.
+        // Nothing is created there. It is refused with no code: none is Paddle's, and the contract has none.
+        if (!PaddleClient.IsOneSegment(customerId))
+        {
+            return Task.FromResult(BillingResult<Uri>.Rejected(null));
+        }
+
+        return Client.CreatePortalSessionAsync(customerId, subscriptionId, cancellationToken);
+    }
 
     /// <inheritdoc />
     public Task<BillingResult<IReadOnlyList<Price>>> GetPricesAsync(CancellationToken cancellationToken) =>

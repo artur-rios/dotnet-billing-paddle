@@ -115,6 +115,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   could suspend a customer who still pays. Any other status is Unavailable too, never a guess, and is logged as a
   warning with the path template and that status, without the subscription's id. The test project now runs the
   conformance kit's subscription suite.
+- Opening the customer portal (UC-09, #11): `CreatePortalSessionAsync` creates a Paddle customer portal session for
+  a customer, naming the subscription in `subscription_ids` when the app gives one, and answers the session's general
+  overview address, whether a subscription is named or not. That address carries a temporary token that lets its
+  holder into the customer's billing: the app sends the customer to it at once and does not store it, and the
+  package neither keeps nor logs it, and asks Paddle for a new session on every call. A customer or a subscription
+  Paddle does not know, and an API key without the permission to create portal sessions, are Rejected with Paddle's
+  error code; a failure, a timeout, an unreachable Paddle and an answer without an overview address that is an
+  absolute web address are Unavailable. A customer id that is empty, `.` or `..` names no customer and is Rejected
+  with no code before Paddle is called.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.
