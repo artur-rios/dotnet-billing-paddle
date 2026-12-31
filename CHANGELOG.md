@@ -68,6 +68,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that verifies under the app's `ReferenceProofOptions`, and an event without one is still read, with no
   reference. Reading calls nothing at Paddle and logs nothing. The test project now runs the conformance kit's
   webhook and reference proof suites, and the README says what an app's webhook route does.
+- Changing a subscription's plan (UC-05, #7): `ChangePlanAsync` moves a subscription to the price the plan code and
+  cycle map to, keeping its quantity. It reads the subscription for the seats of its first item, then replaces the
+  subscription's items with the new price at those seats, with `proration_billing_mode` `prorated_immediately`:
+  prorated and charged at once. Paddle replaces the whole item list, so an item the subscription holds beside its
+  first is not kept. A missing or over-long idempotency key is Rejected with the library's `billing.` code, and a
+  plan code and cycle the price map does not hold as a plan's with `billing.unknown_plan`, before Paddle is called;
+  the key is not sent, since Paddle takes none, and a change repeated after a timeout asks for the same items again.
+  An id that is empty, `.` or `..`, which names no subscription, is Rejected with no error code before Paddle is
+  called. Paddle's refusal of the read, as for an id it does not know, or of the change, as for a canceled
+  subscription or one within 30 minutes of its next billing, is Rejected with Paddle's error code; a failure, a
+  timeout and an unreachable Paddle, on the read or on the change, are Unavailable, and so is a subscription read
+  without a first item of a price and at least one seat. The subscription's status is not held against the change:
+  whether it may be changed is Paddle's to say.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.

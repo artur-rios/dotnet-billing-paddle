@@ -205,10 +205,66 @@ public sealed class PaddleBillingProvider : IBillingProvider
             BillingResult<CheckoutCancellation>.Ok(new CheckoutCancellation(state));
     }
 
-    /// <inheritdoc />
-    public Task<BillingResult<bool>> ChangePlanAsync(string subscriptionId, string planCode, BillingCycles cycle,
-        string idempotencyKey, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("UC-05 changes a subscription's plan.");
+    /// <summary>
+    ///     Moves a subscription to another plan or cycle, keeping its quantity: reads the subscription for the seats
+    ///     of its first item, then replaces its items with the price the plan code and cycle map to, at those seats,
+    ///     prorated and charged at once (<c>proration_billing_mode</c> <c>prorated_immediately</c>).
+    /// </summary>
+    /// <remarks>
+    ///     Paddle replaces a subscription's whole item list, which is why the quantity is read and sent again; an
+    ///     item the subscription holds beside its first is not sent, and so is removed. A repeat reads the
+    ///     subscription again and asks for the same items, which changes nothing again. Whether a subscription may be
+    ///     changed is Paddle's to say: its status is not held against it here.
+    /// </remarks>
+    /// <param name="subscriptionId">Paddle's id of the subscription.</param>
+    /// <param name="planCode">The app's plan code to move to, in any case.</param>
+    /// <param name="cycle">The cycle to move to.</param>
+    /// <param name="idempotencyKey">The app's key, checked and not sent: Paddle takes none.</param>
+    /// <param name="cancellationToken">The caller's token; cancelling it is the only way the call throws.</param>
+    /// <returns>
+    ///     Ok with true when Paddle replaced the items. Rejected with a <see cref="BillingErrorCodes" /> code, Paddle
+    ///     not called, for a missing or over-long key, and with <see cref="BillingErrorCodes.UnknownPlan" /> for a
+    ///     plan code and cycle the price map does not hold as a plan's; Rejected with no code, Paddle not called, for
+    ///     an id that is empty, <c>.</c> or <c>..</c>, which names no subscription; Rejected with Paddle's error code
+    ///     when Paddle refuses the read, as it does an id it does not know, or the change, as it does for a canceled
+    ///     subscription or one within 30 minutes of its next billing. Unavailable when Paddle fails, times out or
+    ///     cannot be reached, on the read or on the change, and when the subscription read holds no first item with
+    ///     a price and at least one seat.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="subscriptionId" /> is null.</exception>
+    public async Task<BillingResult<bool>> ChangePlanAsync(string subscriptionId, string planCode,
+        BillingCycles cycle, string idempotencyKey, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(subscriptionId);
+
+        if (IdempotencyKeys.Validate(idempotencyKey) is { } keyRefused)
+        {
+            return BillingResult<bool>.Rejected(keyRefused);
+        }
+
+        // Only a plan's price, under its cycle: a one-off product's is no plan to move to (FR-SU-01).
+        if (Options.Prices.IdFor(planCode, cycle) is not { } priceId)
+        {
+            return BillingResult<bool>.Rejected(BillingErrorCodes.UnknownPlan);
+        }
+
+        // Such an id's address is the list of subscriptions or the API's root, not a subscription: nothing is asked
+        // of it, least of all a change. It is refused with no code: none is Paddle's, and the contract has none.
+        if (!PaddleClient.IsOneSegment(subscriptionId))
+        {
+            return BillingResult<bool>.Rejected(null);
+        }
+
+        var read = await Client.GetSubscriptionItemAsync(subscriptionId, cancellationToken);
+
+        if (read.Outcome != BillingOutcomes.Ok)
+        {
+            return Failed<PaddleSubscriptionItem, bool>(read);
+        }
+
+        return await Client.ReplaceSubscriptionItemAsync(subscriptionId, read.Value! with { PriceId = priceId },
+            cancellationToken);
+    }
 
     /// <inheritdoc />
     public Task<BillingResult<bool>> ChangeQuantityAsync(string subscriptionId, int quantity, string idempotencyKey,

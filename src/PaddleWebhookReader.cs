@@ -89,7 +89,7 @@ internal sealed class PaddleWebhookReader(PaddleOptions options, ReferenceProofO
     {
         if (PaddleClient.Text(data, "id") is not { } id || string.IsNullOrWhiteSpace(id) ||
             PaddleClient.Text(data, "status") is not { } status || string.IsNullOrWhiteSpace(status) ||
-            FirstItem(data) is not { } item || Quantity(item) is not { } quantity)
+            PaddleClient.FirstItem(data) is not { } item || PaddleClient.Quantity(item) is not { } quantity)
         {
             return null;
         }
@@ -124,7 +124,7 @@ internal sealed class PaddleWebhookReader(PaddleOptions options, ReferenceProofO
     private ProviderPurchase? ReadPurchase(JsonElement data)
     {
         if (PaddleClient.Text(data, "id") is not { } id || string.IsNullOrWhiteSpace(id) ||
-            FirstItem(data) is not { } item || Quantity(item) is not { } quantity ||
+            PaddleClient.FirstItem(data) is not { } item || PaddleClient.Quantity(item) is not { } quantity ||
             !long.TryParse(PaddleClient.Text(data, "details", "totals", "grand_total"), NumberStyles.None,
                 CultureInfo.InvariantCulture, out var amount) ||
             PaddleClient.Text(data, "currency_code") is not { Length: 3 } currency ||
@@ -171,20 +171,6 @@ internal sealed class PaddleWebhookReader(PaddleOptions options, ReferenceProofO
 
         return ReferenceProof.Verifies(reference, proof, options.WebhookSecret, proofOptions) ? reference : null;
     }
-
-    // The first of a subscription's or a transaction's items: the one the package sold.
-    private static JsonElement? FirstItem(JsonElement data) =>
-        PaddleClient.Member(data, "items") is { ValueKind: JsonValueKind.Array } items && items.GetArrayLength() > 0 &&
-        items[0].ValueKind == JsonValueKind.Object
-            ? items[0]
-            : null;
-
-    // An item's seats or units: a whole number, at least one.
-    private static int? Quantity(JsonElement item) =>
-        PaddleClient.Member(item, "quantity") is { ValueKind: JsonValueKind.Number } number &&
-        number.TryGetInt32(out var quantity) && quantity >= 1
-            ? quantity
-            : null;
 
     // A time of Paddle's, which writes RFC 3339 in UTC; null when there is none or it is no time.
     private static DateTimeOffset? Time(string? text) =>
