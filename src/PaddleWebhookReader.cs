@@ -106,7 +106,7 @@ internal sealed class PaddleWebhookReader(PaddleOptions options, ReferenceProofO
         {
             Id = id,
             CustomerId = PaddleClient.Text(data, "customer_id"),
-            State = StateOf(status),
+            State = PaddleClient.SubscriptionStateOf(status),
             RawStatus = status,
             PlanCode = plan?.Code,
             Cycle = plan?.Cycle,
@@ -150,17 +150,6 @@ internal sealed class PaddleWebhookReader(PaddleOptions options, ReferenceProofO
             Reference = VerifiedReference(data)
         };
     }
-
-    // Paddle's subscription statuses, one to one (FR-WH-08).
-    private static SubscriptionStates StateOf(string status) => status switch
-    {
-        "trialing" => SubscriptionStates.Trialing,
-        "active" => SubscriptionStates.Active,
-        "past_due" => SubscriptionStates.PastDue,
-        "paused" => SubscriptionStates.Paused,
-        "canceled" => SubscriptionStates.Canceled,
-        _ => SubscriptionStates.Unknown
-    };
 
     // Anyone can open a checkout of their own naming any reference; only one the package opened carries its proof.
     // Without it the event names no reference, and the app resolves it by its ids alone (FR-WH-15).

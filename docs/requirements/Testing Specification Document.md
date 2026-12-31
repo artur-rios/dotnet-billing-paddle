@@ -59,7 +59,7 @@ settings types with no behaviour beyond their checks, which the options tests co
 `PaddleConformanceTests` derives the conformance kit's suites, each with one empty class over
 `PaddleFixture`, with nothing overridden and no check left out. A suite is derived in the use case after
 which everything it calls exists: UC-01 derives `SettingsConformance`, UC-04 `CheckoutConformance`, UC-11
-`WebhookConformance` and `ReferenceProofConformance`, and `SubscriptionConformance`,
+`WebhookConformance` and `ReferenceProofConformance`, UC-08 `SubscriptionConformance`, and
 `PortalAndPriceConformance` and `BillingResultConformance` follow with the use cases that complete them.
 Every check of every suite also fails when the provider logged an id, a reference, a key, a secret or a
 webhook body.

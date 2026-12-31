@@ -928,4 +928,99 @@ public sealed class PaddleHttpLoggingTests
         Assert.Empty(stub.Requests);
         Assert.Empty(stub.Logs.Lines);
     }
+
+    [Fact]
+    public async Task GivenAStateReadPaddleRefuses_WhenItIsLogged_ThenTheSubscriptionsIdInItsAddressIsNot()
+    {
+        // Given: Paddle's refusal names the subscription in its detail, which is never read
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.NotFound,
+            $"{{\"error\":{{\"code\":\"not_found\",\"detail\":\"No {SubscriptionId}.\"}}}}");
+
+        // When
+        var result = await stub.Provider().GetSubscriptionStateAsync(SubscriptionId, Token);
+
+        // Then (FR-CL-09, FR-CL-10): the refusal is answered Unavailable (FR-SU-08) and logged as the refusal it was
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Equal(s_subscriptionPath, Assert.Single(stub.Requests).Path);
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused GET /subscriptions/{id} with 404 not_found", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionStatusThePackageDoesNotKnow_WhenItIsLogged_ThenThePathTemplateAndItAreAll()
+    {
+        // Given: a subscription, with its customer and its price, in a status Paddle does not document
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.StarterMonthly, 3, "deleted"));
+
+        // When
+        await stub.Provider().GetSubscriptionStateAsync(SubscriptionId, Token);
+
+        // Then (FR-SU-09): the status is Paddle's word, not the customer's, and the subscription's id is not logged
+        var line = TheLine(stub, "Method", "Path", "RawStatus");
+        Assert.Equal("Paddle answered GET /subscriptions/{id} with a status the package does not map: deleted",
+            line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAStateReadThatFails_WhenItIsLogged_ThenOnlyTheMethodThePathTemplateAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on a read of its own
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.BadGateway,
+            $"{{\"echo\":\"{SubscriptionId} {PaddleSettings.ApiKey}\"}}");
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Get, s_subscriptionPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Get, s_subscriptionPath);
+
+        // When
+        await failing.Provider().GetSubscriptionStateAsync(SubscriptionId, Token);
+        await timingOut.Provider().GetSubscriptionStateAsync(SubscriptionId, Token);
+        await unreachable.Provider().GetSubscriptionStateAsync(SubscriptionId, Token);
+
+        // Then
+        Assert.Equal("Paddle failed GET /subscriptions/{id} with 502",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on GET /subscriptions/{id}", TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on GET /subscriptions/{id}",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionWithoutAStatus_WhenTheStateReadIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            $"{{\"data\":{{\"id\":\"{SubscriptionId}\",\"customer_id\":\"{CustomerId}\"}}}}");
+
+        // When
+        await stub.Provider().GetSubscriptionStateAsync(SubscriptionId, Token);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered GET /subscriptions/{id} with 200, but not what was asked", line.Message);
+    }
+
+    [Theory]
+    [InlineData("canceled")]
+    [InlineData("active")]
+    public async Task GivenASubscriptionsStateThatIsRead_WhenPaddleAnswersIt_ThenNothingIsLogged(string status)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.StarterMonthly, 3, status));
+
+        // When
+        var result = await stub.Provider().GetSubscriptionStateAsync(SubscriptionId, Token);
+
+        // Then: the package logs only failures, and the client factory logs nothing (FR-CL-11)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Single(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
 }

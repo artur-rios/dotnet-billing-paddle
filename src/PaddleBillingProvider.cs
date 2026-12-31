@@ -392,10 +392,33 @@ public sealed class PaddleBillingProvider : IBillingProvider
         return await Client.CancelSubscriptionAsync(subscriptionId, effectiveFrom, cancellationToken);
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    ///     Reads whether Paddle has canceled a subscription, from the status of the subscription alone:
+    ///     <c>canceled</c> is Canceled; <c>active</c>, <c>trialing</c>, <c>past_due</c> and <c>paused</c> are
+    ///     NotCanceled, since Paddle may still take a payment in each.
+    /// </summary>
+    /// <remarks>
+    ///     It is what an app asks after a cancellation Paddle refused, since an earlier one, whose answer was lost,
+    ///     may have ended the subscription already. A subscription canceled at the end of its billing period keeps
+    ///     its status until then, with the cancellation as its scheduled change: it is NotCanceled until Paddle ends
+    ///     it. Nothing but Paddle's own word answers Canceled: a subscription that cannot be read is Unavailable,
+    ///     whatever kept it from being read, since read as canceled it could suspend a customer who still pays.
+    /// </remarks>
+    /// <param name="subscriptionId">Paddle's id of the subscription.</param>
+    /// <param name="cancellationToken">The caller's token; cancelling it is the only way the call throws.</param>
+    /// <returns>
+    ///     Ok with Canceled or NotCanceled. Never Rejected: Unavailable when Paddle refuses the read with any 4xx, as
+    ///     it does an id it does not know or the API key; when Paddle fails, times out or cannot be reached; when its
+    ///     answer holds no status; and for a status that is none of those five, which is logged and never guessed.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="subscriptionId" /> is null.</exception>
     public Task<BillingResult<SubscriptionCancellationStates>> GetSubscriptionStateAsync(string subscriptionId,
-        CancellationToken cancellationToken) =>
-        throw new NotSupportedException("UC-08 reads whether a subscription is canceled.");
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(subscriptionId);
+
+        return Client.GetSubscriptionStateAsync(subscriptionId, cancellationToken);
+    }
 
     /// <inheritdoc />
     public Task<BillingResult<Uri>> CreatePortalSessionAsync(string customerId, string? subscriptionId,

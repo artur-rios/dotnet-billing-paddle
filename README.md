@@ -11,7 +11,8 @@ behaviour, and then extend it to the full contract of `ArturRios.Billing`'s firs
 
 > **Status:** the provider registers from its settings (UC-01), starts checkouts (UC-02), reads a checkout's state
 > (UC-03), cancels a checkout (UC-04), changes a subscription's plan (UC-05) and its quantity (UC-06), cancels a
-> subscription (UC-07), and reads Paddle's webhooks (UC-11); the other use cases come next.
+> subscription (UC-07), reads whether a subscription is canceled (UC-08), and reads Paddle's webhooks (UC-11); the
+> other use cases come next.
 > `ArturRios.Billing.Paddle` is not on nuget.org until its first release, `0.1.0`.
 
 ## What it does
@@ -334,7 +335,7 @@ view.
 | [#7](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/7) | UC-05 — Change a subscription's plan | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
 | [#8](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/8) | UC-06 — Change a subscription's quantity | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
 | [#9](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/9) | UC-07 — Cancel a subscription | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
-| [#10](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/10) | UC-08 — Read whether a subscription is canceled | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
+| [#10](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/10) | UC-08 — Read whether a subscription is canceled | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
 
 ### M-05 — Portal and prices
 
