@@ -21,6 +21,8 @@ public sealed class PaddleClientTests
         new Dictionary<string, string> { ["billing_reference"] = "order-1", ["billing_reference_proof"] = "proof-1" },
         PaddleSettings.CheckoutUrl);
 
+    private static readonly string s_transactionPath = PaddleStub.TransactionPath(TransactionId);
+
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     private static JsonElement Body(PaddleStub stub) =>
@@ -440,5 +442,130 @@ public sealed class PaddleClientTests
         Assert.Equal(BillingOutcomes.Unavailable, (await client.CreateCustomerAsync(Email, Token)).Outcome);
         Assert.Equal(BillingOutcomes.Unavailable, (await client.CreateCustomerAsync(Email, Token)).Outcome);
         Assert.Equal(BillingOutcomes.Unavailable, (await client.CreateCustomerAsync(Email, Token)).Outcome);
+    }
+
+    [Theory]
+    [InlineData("draft", CheckoutStates.Open)]
+    [InlineData("ready", CheckoutStates.Open)]
+    [InlineData("billed", CheckoutStates.Paid)]
+    [InlineData("paid", CheckoutStates.Paid)]
+    [InlineData("completed", CheckoutStates.Paid)]
+    [InlineData("past_due", CheckoutStates.Paid)]
+    [InlineData("canceled", CheckoutStates.Canceled)]
+    public async Task GivenATransactionInAStatusTheClientMaps_WhenItsStateIsRead_ThenTheStateAndTheRawStatusAreAnswered(
+        string status, CheckoutStates state)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, status, CustomerId));
+
+        // When
+        var result = await stub.Client().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then (FR-CK-14, FR-CK-15)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal((state, status), (result.Value!.State, result.Value.RawStatus));
+
+        // And: one GET /transactions/{id}, with no query and no body
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Get, s_transactionPath, "", null),
+            (request.Method, request.Path, request.Query, request.Body));
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("Paid")]
+    [InlineData("paid ")]
+    [InlineData("")]
+    public async Task GivenAStatusTheClientDoesNotMap_WhenAStateIsRead_ThenItIsUnavailable(string status)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, status));
+
+        // When
+        var result = await stub.Client().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then: never Open, Paid or Canceled by a guess (FR-CK-16)
+        Assert.Equal((BillingOutcomes.Unavailable, null, null), (result.Outcome, result.ErrorCode, result.Value));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"status\":\"paid\"}")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":[{\"id\":\"txn_fake_0001\",\"status\":\"paid\"}]}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\"}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"status\":null}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"status\":7}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"status\":[\"paid\"]}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"status\":{\"value\":\"paid\"}}}")]
+    public async Task GivenA2xxWithoutAStatus_WhenAStateIsRead_ThenItIsUnavailable(string answer)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Client().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenPaddleRefusesOrFails_WhenAStateIsRead_ThenTheOutcomeIsTheClients()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.NotFound,
+            PaddleStub.Error("not_found"));
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.TooManyRequests,
+            PaddleStub.Error("too_many_requests"));
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.BadRequest, "Bad Request",
+            "text/plain");
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.InternalServerError);
+        stub.Handler.AnswerTimeout(HttpMethod.Get, s_transactionPath);
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Get, s_transactionPath);
+        var client = stub.Client();
+
+        // When
+        var unknown = await client.GetCheckoutStateAsync(TransactionId, Token);
+        var limited = await client.GetCheckoutStateAsync(TransactionId, Token);
+        var refused = await client.GetCheckoutStateAsync(TransactionId, Token);
+        var failed = await client.GetCheckoutStateAsync(TransactionId, Token);
+        var timedOut = await client.GetCheckoutStateAsync(TransactionId, Token);
+        var unreachable = await client.GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then (FR-CL-02 – FR-CL-05)
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (unknown.Outcome, unknown.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, "too_many_requests"), (limited.Outcome, limited.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, null), (refused.Outcome, refused.ErrorCode));
+        Assert.Equal(BillingOutcomes.Unavailable, failed.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreachable.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenAStateIsRead_ThenTheIdIsEscaped()
+    {
+        // Given
+        const string id = "txn fake/0001?status=paid&x#y";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.TransactionPath(id), HttpStatusCode.OK,
+            PaddleStub.Transaction(id, "ready"));
+
+        // When
+        var result = await stub.Client().GetCheckoutStateAsync(id, Token);
+
+        // Then: one path segment, and no query
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal(("/transactions/txn%20fake%2F0001%3Fstatus%3Dpaid%26x%23y", ""), (request.Path, request.Query));
     }
 }

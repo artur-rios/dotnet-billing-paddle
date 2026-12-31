@@ -112,9 +112,30 @@ public sealed class PaddleBillingProvider : IBillingProvider
             cancellationToken);
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    ///     Reads where a checkout stands, from the status of its Paddle transaction: <c>draft</c> and <c>ready</c> are
+    ///     Open; <c>billed</c>, <c>paid</c>, <c>completed</c> and <c>past_due</c> are Paid; <c>canceled</c> is
+    ///     Canceled.
+    /// </summary>
+    /// <param name="checkoutId">
+    ///     The checkout's id, which is its transaction's: the <see cref="CheckoutSession.Id" /> the checkout started
+    ///     with.
+    /// </param>
+    /// <param name="cancellationToken">The caller's token; cancelling it is the only way the call throws.</param>
+    /// <returns>
+    ///     Ok with the neutral state and Paddle's status exactly as Paddle reported it. Rejected with Paddle's error
+    ///     code when Paddle refuses, as it does an id it does not know or the API key. Unavailable when Paddle fails,
+    ///     times out or cannot be reached, when its answer holds no status, and for any other status, which is
+    ///     logged and never guessed: read as closed, it could let a paid checkout be paid again.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="checkoutId" /> is null.</exception>
     public Task<BillingResult<CheckoutStatus>> GetCheckoutStateAsync(string checkoutId,
-        CancellationToken cancellationToken) => throw new NotSupportedException("UC-03 reads a checkout's state.");
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(checkoutId);
+
+        return Client.GetCheckoutStateAsync(checkoutId, cancellationToken);
+    }
 
     /// <inheritdoc />
     public Task<BillingResult<CheckoutCancellation>> CancelCheckoutAsync(string checkoutId, string idempotencyKey,
