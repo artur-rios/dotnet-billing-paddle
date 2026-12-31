@@ -164,6 +164,34 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
         return BillingResult<CheckoutStatus>.Unavailable();
     }
 
+    /// <summary>
+    ///     Cancels a transaction by setting its status to <c>canceled</c> (<c>PATCH /transactions/{id}</c>, FR-CK-18).
+    ///     The caller reads the transaction first (<see cref="GetCheckoutStateAsync" />) and cancels only one that is
+    ///     still open; Paddle refuses the others it does not cancel, such as one it created for a subscription.
+    /// </summary>
+    /// <param name="transactionId">
+    ///     Paddle's id of the transaction, sent as one escaped path segment: one <see cref="IsOneSegment" /> accepts.
+    /// </param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with Canceled for a 2xx in JSON, whatever it holds: the call asks for nothing back, and Paddle's 2xx
+    ///     is its word that the status was set. Rejected with Paddle's error code when Paddle refuses (FR-CK-20).
+    /// </returns>
+    public Task<BillingResult<CheckoutCancellation>> CancelCheckoutAsync(string transactionId,
+        CancellationToken cancellationToken) =>
+        SendAsync(HttpMethod.Patch, $"{TransactionsPath}/{Uri.EscapeDataString(transactionId)}", TransactionPath,
+            new Dictionary<string, object?> { ["status"] = "canceled" },
+            _ => new CheckoutCancellation(CheckoutCancellationStates.Canceled), cancellationToken);
+
+    /// <summary>
+    ///     Whether an id, escaped, is one segment of a path, so that a request for it goes to the one resource it
+    ///     names. An empty id leaves the path at its collection; <c>.</c> and <c>..</c>, which escaping leaves as they
+    ///     are, are resolved away before a request is sent, to the collection and to what is above it.
+    /// </summary>
+    /// <param name="id">The id, as the app gave it.</param>
+    /// <returns>False for an empty id, <c>.</c> and <c>..</c>; true for any other.</returns>
+    public static bool IsOneSegment(string id) => id.Length > 0 && id != "." && id != "..";
+
     // A web address only: on Linux a path such as /checkout parses as an absolute file address.
     private static CheckoutSession? ReadSession(JsonElement root) =>
         Text(root, "data", "id") is { Length: > 0 } id &&

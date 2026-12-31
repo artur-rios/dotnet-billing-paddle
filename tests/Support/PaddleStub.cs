@@ -26,6 +26,13 @@ namespace ArturRios.Billing.Paddle.Tests.Support;
 ///         one of Paddle's or not. Each use case adds the routes of its operations (<see cref="OperationOf" />,
 ///         <see cref="Serve" />), and UC-11 the bodies of Paddle's events.
 ///     </para>
+///     <para>
+///         A status queued for a cancel of a checkout is the status of the transaction that cancel names: the stub
+///         reports it to the read the cancel starts with and, when it is one Paddle cancels a transaction in
+///         (<c>draft</c> or <c>ready</c>), accepts the request that cancels it. While a cancel's answer waits, a read
+///         of a transaction is that cancel's; with none waiting, it is a read of a checkout's state. An expiry the
+///         kit gives is reported nowhere: Paddle's transactions have none.
+///     </para>
 /// </remarks>
 public sealed class PaddleStub : IBillingProviderStub, IDisposable
 {
@@ -108,7 +115,8 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     {
         ArgumentNullException.ThrowIfNull(answer);
 
-        if (operation is not (ProviderOperations.CreateCheckout or ProviderOperations.GetCheckoutState))
+        if (operation is not (ProviderOperations.CreateCheckout or ProviderOperations.GetCheckoutState
+            or ProviderOperations.CancelCheckout))
         {
             throw new NotSupportedException(
                 $"{UseCaseOf(operation)} adds the stub's route for {operation}; the stub has none yet.");
@@ -232,17 +240,16 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     private void Route(HttpMethod method, Uri address, string? body)
     {
         var path = address.AbsolutePath;
-
-        if (OperationOf(method, path) is not { } operation)
-        {
-            return;
-        }
-
         var query = HttpUtility.ParseQueryString(address.Query);
         var sent = Json(body);
 
         lock (_gate)
         {
+            if (OperationOf(method, path) is not { } operation)
+            {
+                return;
+            }
+
             _calls.Add(Call(operation, method, path, query["email"], sent));
 
             if (_answers.TryGetValue(operation, out var queue) && queue.Count > 0)
@@ -253,12 +260,18 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     }
 
     // The operation a request serves, by its method and the shape of its path. Finding or creating a customer is part
-    // of starting a checkout (FR-CK-21). A read of one transaction, whatever its id, is a read of a checkout's state.
-    private static ProviderOperations? OperationOf(HttpMethod method, string path) => (method.Method, path) switch
+    // of starting a checkout (FR-CK-21). A change of one transaction, whatever its id, is a cancel of a checkout. A
+    // read of one is the read a cancel starts with while the kit's answer for a cancel waits, which the kit queues
+    // just before it cancels; otherwise it is a read of a checkout's state.
+    private ProviderOperations? OperationOf(HttpMethod method, string path) => (method.Method, path) switch
     {
         ("POST", TransactionsPath) => ProviderOperations.CreateCheckout,
         ("GET" or "POST", CustomersPath) => ProviderOperations.CreateCheckout,
-        ("GET", _) when TransactionIdIn(path) is not null => ProviderOperations.GetCheckoutState,
+        ("PATCH", _) when TransactionIdIn(path) is not null => ProviderOperations.CancelCheckout,
+        ("GET", _) when TransactionIdIn(path) is not null =>
+            _answers.TryGetValue(ProviderOperations.CancelCheckout, out var cancels) && cancels.Count > 0
+                ? ProviderOperations.CancelCheckout
+                : ProviderOperations.GetCheckoutState,
         _ => null
     };
 
@@ -290,12 +303,19 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     // Queues Paddle's form of the kit's answer for the request that just arrived. A failure answers the first request
     // the operation makes; Ok answers every one of them, and is used up by the request that ends the operation: the
-    // transaction's creation for a checkout, which may look for its customer first, and the one read for a state.
+    // transaction's creation for a checkout, which may look for its customer first; the one read for a state; and,
+    // for a cancel, the request that cancels, or the read before it when that read reports a transaction Paddle
+    // does not cancel, which no request follows.
     private void Serve(ProviderOperations operation, Queue<StubAnswer> queue, HttpMethod method, string path,
         string? emailAsked, JsonElement sent)
     {
         var answer = queue.Peek();
-        var ends = operation != ProviderOperations.CreateCheckout || path == TransactionsPath;
+        var ends = operation switch
+        {
+            ProviderOperations.CreateCheckout => path == TransactionsPath,
+            ProviderOperations.CancelCheckout => method == HttpMethod.Patch || !Cancelable(StatusOf(answer)),
+            _ => true
+        };
 
         if (ends || answer.Kind is not (StubAnswerKinds.Ok or StubAnswerKinds.Status))
         {
@@ -320,9 +340,13 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
                 Handler.Answer(method, path, HttpStatusCode.OK, Data(null));
                 break;
             default:
-                if (operation == ProviderOperations.GetCheckoutState)
+                if (method == HttpMethod.Get && operation != ProviderOperations.CreateCheckout)
                 {
-                    Report(method, path, answer);
+                    Report(method, path, StatusOf(answer));
+                }
+                else if (operation == ProviderOperations.CancelCheckout)
+                {
+                    Report(method, path, "canceled");
                 }
                 else
                 {
@@ -333,11 +357,17 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         }
     }
 
-    // Paddle answering the read of a transaction: the one the path names, in the status the kit gave, written exactly
-    // as given, whether Paddle documents it or not. An Ok answer gives no status: the transaction is as it was created.
-    private void Report(HttpMethod method, string path, StubAnswer answer) =>
-        Handler.Answer(method, path, HttpStatusCode.OK,
-            Transaction(TransactionIdIn(path)!, answer.RawStatus ?? "draft"));
+    // The status of the transaction the kit's answer is about, written exactly as given, whether Paddle documents it
+    // or not. An Ok answer gives no status: the transaction is as it was created.
+    private static string StatusOf(StubAnswer answer) => answer.RawStatus ?? "draft";
+
+    // The statuses Paddle cancels a transaction in when asked to set its status.
+    private static bool Cancelable(string status) => status is "draft" or "ready";
+
+    // Paddle answering with a transaction: the one the path names, in a status. A read reports the status the kit
+    // gave; the request that cancels is accepted, and answers the transaction canceled.
+    private void Report(HttpMethod method, string path, string status) =>
+        Handler.Answer(method, path, HttpStatusCode.OK, Transaction(TransactionIdIn(path)!, status));
 
     // Paddle accepting a request of a checkout: the customer with the email asked, if the stub has one; a new
     // customer, or a conflict when the email is taken; and the transaction, opening on the address the request gave.
@@ -402,7 +432,6 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     private static string UseCaseOf(ProviderOperations operation) => operation switch
     {
-        ProviderOperations.CancelCheckout => "UC-04",
         ProviderOperations.ChangePlan => "UC-05",
         ProviderOperations.ChangeQuantity => "UC-06",
         ProviderOperations.CancelSubscription => "UC-07",

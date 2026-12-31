@@ -34,6 +34,16 @@ public sealed class PaddleHttpLoggingTests
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
+    // A stub whose transaction, with its customer, is read open: what a cancel finds before it cancels.
+    private static PaddleStub Open()
+    {
+        var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "ready", CustomerId));
+
+        return stub;
+    }
+
     // The one line a failed call logs: a warning of the client's, with nothing but what its message shows.
     private static CapturedLog TheLine(PaddleStub stub, params string[] arguments)
     {
@@ -348,6 +358,135 @@ public sealed class PaddleHttpLoggingTests
 
         // Then
         Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenACancelPaddleRefuses_WhenItIsLogged_ThenTheTransactionsIdAndTheAppsKeyAreNot()
+    {
+        // Given: Paddle's refusal names the transaction in its detail, which is never read
+        using var stub = Open();
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.BadRequest,
+            $"{{\"error\":{{\"code\":\"transaction_immutable\",\"detail\":\"{TransactionId} is immutable.\"}}}}");
+
+        // When
+        await stub.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+
+        // Then (FR-CL-09, FR-CL-10)
+        Assert.Equal(new[] { s_transactionPath, s_transactionPath }, stub.Requests.Select(request => request.Path));
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused PATCH /transactions/{id} with 400 transaction_immutable", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenACancelThatFails_WhenItIsLogged_ThenOnlyTheMethodThePathTemplateAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on the request that cancels
+        using var failing = Open();
+        failing.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.BadGateway,
+            $"{{\"echo\":\"{TransactionId} {PaddleSettings.ApiKey} {Key}\"}}");
+        using var timingOut = Open();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Patch, s_transactionPath);
+        using var unreachable = Open();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Patch, s_transactionPath);
+
+        // When
+        await failing.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+        await timingOut.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+        await unreachable.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+
+        // Then
+        Assert.Equal("Paddle failed PATCH /transactions/{id} with 502",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on PATCH /transactions/{id}", TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on PATCH /transactions/{id}",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenACancelAnsweredWithWhatIsNotJson_WhenItIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given
+        using var stub = Open();
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.OK,
+            $"<html>{TransactionId} {CustomerId}</html>", "text/html");
+
+        // When
+        await stub.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered PATCH /transactions/{id} with 200, but not what was asked", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenACancelOfATransactionInAStatusThePackageDoesNotMap_WhenItIsLogged_ThenTheReadsLineIsAll()
+    {
+        // Given: the cancel's read finds a status Paddle does not document
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "pending", CustomerId));
+
+        // When
+        await stub.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+
+        // Then (FR-CK-16): the status with the read's path template, and never the id or the app's key
+        var line = TheLine(stub, "Method", "Path", "RawStatus");
+        Assert.Equal("Paddle answered GET /transactions/{id} with a status the package does not map: pending",
+            line.Message);
+    }
+
+    [Fact]
+    public async Task GivenACancelWhoseReadPaddleRefuses_WhenItIsLogged_ThenTheLineIsTheReads()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.NotFound,
+            $"{{\"error\":{{\"code\":\"not_found\",\"detail\":\"No {TransactionId}.\"}}}}");
+
+        // When
+        await stub.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused GET /transactions/{id} with 404 not_found", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenACheckoutThatIsCanceled_WhenPaddleAnswersItsCalls_ThenNothingIsLogged()
+    {
+        // Given: the read and the cancel, both accepted; and a cancel of a transaction already paid
+        using var open = Open();
+        open.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "canceled", CustomerId));
+        using var paid = PaddleStub.Start();
+        paid.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "paid", CustomerId));
+
+        // When
+        var canceled = await open.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+        var alreadyPaid = await paid.Provider().CancelCheckoutAsync(TransactionId, Key, Token);
+
+        // Then: the package logs only failures, and the client factory logs nothing (FR-CL-11)
+        Assert.Equal((BillingOutcomes.Ok, BillingOutcomes.Ok), (canceled.Outcome, alreadyPaid.Outcome));
+        Assert.Equal(2, open.Requests.Count);
+        Assert.Empty(open.Logs.Lines);
+        Assert.Empty(paid.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenACancelTheLibraryRefuses_WhenItIsAnswered_ThenNothingIsLogged()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+
+        // When: no key, a key too long, and an id that names no transaction
+        await stub.Provider().CancelCheckoutAsync(TransactionId, "", Token);
+        await stub.Provider().CancelCheckoutAsync(TransactionId, Key.PadRight(256, 'k'), Token);
+        await stub.Provider().CancelCheckoutAsync("..", Key, Token);
+
+        // Then
+        Assert.Empty(stub.Requests);
         Assert.Empty(stub.Logs.Lines);
     }
 }

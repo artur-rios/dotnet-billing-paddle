@@ -8,12 +8,14 @@ namespace ArturRios.Billing.Paddle.Tests;
 /// <summary>
 ///     The provider's operations, each with the use case that built it. UC-02: the app starts a checkout, which
 ///     becomes a Paddle transaction opened on the app's own page (FR-CK-01 – FR-CK-13, FR-CK-21, FR-CL-13). UC-03: the
-///     app reads where a checkout stands, from its transaction's status (FR-CK-14 – FR-CK-16).
+///     app reads where a checkout stands, from its transaction's status (FR-CK-14 – FR-CK-16). UC-04: the app cancels a
+///     checkout, whose transaction is read and, while it is still open, set to canceled (FR-CK-17 – FR-CK-20).
 /// </summary>
 [Trait("Category", "Unit")]
 public sealed class PaddleBillingProviderTests
 {
     private const string Key = "checkout-key-1";
+    private const string CancelKey = "cancel-key-1";
     private const string Reference = "order-1";
     private const string Email = "ada@example.com";
     private const string TransactionId = "txn_fake_0001";
@@ -51,6 +53,11 @@ public sealed class PaddleBillingProviderTests
 
         return stub;
     }
+
+    // The stub's next PATCH /transactions/{id} answers the transaction, canceled.
+    private static void Cancels(PaddleStub stub) =>
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "canceled"));
 
     private static void FindsCustomers(PaddleStub stub, params (string Id, string Email)[] found) =>
         stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK, PaddleStub.Customers(found));
@@ -1160,7 +1167,608 @@ public sealed class PaddleBillingProviderTests
     }
 
     [Theory]
-    [InlineData(ProviderOperations.CancelCheckout, "UC-04")]
+    [InlineData("draft")]
+    [InlineData("ready")]
+    public async Task GivenATransactionStillOpen_WhenTheAppCancelsTheCheckout_ThenItsStatusIsSetToCanceled(
+        string status)
+    {
+        // Given (main flow)
+        using var stub = Standing(status);
+        Cancels(stub);
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then: Canceled, with no expiry, which Paddle's transactions have none of (step 4)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(CheckoutCancellationStates.Canceled, result.Value!.State);
+        Assert.Null(result.Value.ExpiresAt);
+
+        // And: the transaction is read, then its status set and nothing else (steps 2 and 3, FR-CK-18)
+        Assert.Equal(new[] { $"GET {s_transactionPath}", $"PATCH {s_transactionPath}" }, Routes(stub));
+        Assert.Equal(("", null), (stub.Requests[0].Query, stub.Requests[0].Body));
+        Assert.Equal(("", "{\"status\":\"canceled\"}"), (stub.Requests[1].Query, stub.Requests[1].Body));
+        Assert.StartsWith("application/json", stub.Requests[1].Headers["Content-Type"]);
+
+        // And: each request carries the API key, and neither the app's key, which Paddle takes none of (FR-CL-12,
+        // FR-CL-13)
+        Assert.All(stub.Requests, request =>
+        {
+            Assert.Equal($"Bearer {PaddleSettings.ApiKey}", request.Headers["Authorization"]);
+            Assert.DoesNotContain(request.Headers.Keys,
+                name => name.Contains("idempotency", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(request.Headers,
+                header => header.Value.Contains(CancelKey, StringComparison.Ordinal));
+        });
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Theory]
+    [InlineData("billed")]
+    [InlineData("paid")]
+    [InlineData("completed")]
+    [InlineData("past_due")]
+    public async Task GivenATransactionThatIsPaid_WhenTheCheckoutIsCanceled_ThenItAnswersAlreadyPaid(string status)
+    {
+        // Given (AF-01)
+        using var stub = Standing(status);
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then (FR-CK-17)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(CheckoutCancellationStates.AlreadyPaid, result.Value!.State);
+        Assert.Null(result.Value.ExpiresAt);
+
+        // And: nothing is changed: the read is the only request
+        Assert.Equal($"GET {s_transactionPath}", Route(Assert.Single(stub.Requests)));
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenATransactionAlreadyCanceled_WhenTheCheckoutIsCanceled_ThenItAnswersCanceledAndChangesNothing()
+    {
+        // Given (AF-02)
+        using var stub = Standing("canceled");
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then (FR-CK-19)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(CheckoutCancellationStates.Canceled, result.Value!.State);
+        Assert.Null(result.Value.ExpiresAt);
+        Assert.Equal($"GET {s_transactionPath}", Route(Assert.Single(stub.Requests)));
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, "transaction_immutable")]
+    [InlineData(HttpStatusCode.Conflict, "transaction_invalid_status_change")]
+    [InlineData(HttpStatusCode.Forbidden, "forbidden")]
+    public async Task GivenPaddleRefusesTheCancel_WhenTheCheckoutIsCanceled_ThenItIsRejectedWithPaddlesCode(
+        HttpStatusCode status, string code)
+    {
+        // Given (AF-03): a transaction Paddle created for a subscription, or one paid since it was read
+        using var stub = Standing("ready");
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, status, PaddleStub.Error(code));
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then (FR-CK-20)
+        Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+        Assert.Null(result.Value);
+        Assert.Equal(new[] { $"GET {s_transactionPath}", $"PATCH {s_transactionPath}" }, Routes(stub));
+        Assert.Equal($"Paddle refused PATCH /transactions/{{id}} with {(int)status} {code}",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenARefusalWithoutAnErrorCode_WhenTheCheckoutIsCanceled_ThenItIsRejectedWithNoCode()
+    {
+        // Given: a 4xx that is not Paddle's JSON
+        using var stub = Standing("draft");
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.BadRequest, "Bad Request",
+            "text/plain");
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, null), (result.Outcome, result.ErrorCode));
+    }
+
+    [Fact]
+    public async Task GivenATransactionPaddleDoesNotKnow_WhenTheCheckoutIsCanceled_ThenItIsRejectedWithPaddlesCode()
+    {
+        // Given (AF-04): the read finds no such transaction
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.NotFound,
+            PaddleStub.Error("not_found"));
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then: the read's refusal is the cancel's, and nothing is asked after it
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (result.Outcome, result.ErrorCode));
+        Assert.Null(result.Value);
+        Assert.Equal($"GET {s_transactionPath}", Route(Assert.Single(stub.Requests)));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, "authentication_malformed")]
+    [InlineData(HttpStatusCode.Forbidden, "forbidden")]
+    public async Task GivenPaddleRefusesTheApiKey_WhenTheCheckoutIsCanceled_ThenItIsRejectedWithPaddlesCode(
+        HttpStatusCode status, string code)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, status, PaddleStub.Error(code, "authentication"));
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+        Assert.Single(stub.Requests);
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("expired")]
+    [InlineData("Ready")]
+    [InlineData("")]
+    public async Task GivenAStatusThePackageDoesNotMap_WhenTheCheckoutIsCanceled_ThenItIsUnavailableAndLogged(
+        string status)
+    {
+        // Given (AF-05)
+        using var stub = Standing(status);
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then: never a guess that it is open, which would cancel it, or closed; the status is logged with the
+        // read's path template
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Null(result.Value);
+        Assert.Equal($"GET {s_transactionPath}", Route(Assert.Single(stub.Requests)));
+        Assert.Equal($"Paddle answered GET /transactions/{{id}} with a status the package does not map: {status}",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenTheReadFails_WhenTheCheckoutIsCanceled_ThenItIsUnavailableAndNothingIsChanged()
+    {
+        // Given (AF-06): a failure, a timeout and an unreachable Paddle, each on the read of a cancel of its own
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.ServiceUnavailable);
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Get, s_transactionPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Get, s_transactionPath);
+
+        // When
+        var failed = await failing.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+        var timedOut = await timingOut.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+        var unreached = await unreachable.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then (FR-CL-03 – FR-CL-05)
+        Assert.Equal((BillingOutcomes.Unavailable, null), (failed.Outcome, failed.ErrorCode));
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreached.Outcome);
+        Assert.Equal("Paddle failed GET /transactions/{id} with 503", Assert.Single(failing.Logs.Lines).Message);
+        Assert.Equal("Paddle timed out on GET /transactions/{id}", Assert.Single(timingOut.Logs.Lines).Message);
+        Assert.Equal("Paddle was unreachable on GET /transactions/{id}",
+            Assert.Single(unreachable.Logs.Lines).Message);
+        Assert.All(new[] { failing, timingOut, unreachable },
+            stub => Assert.Equal($"GET {s_transactionPath}", Route(Assert.Single(stub.Requests))));
+    }
+
+    [Fact]
+    public async Task GivenTheCancelFails_WhenTheCheckoutIsCanceled_ThenItIsUnavailableAndLoggedByPathTemplate()
+    {
+        // Given (AF-06): the transaction is read open, and the request that cancels it fails, times out or cannot
+        // be made
+        using var failing = Standing("ready");
+        failing.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.BadGateway);
+        using var timingOut = Standing("ready");
+        timingOut.Handler.AnswerTimeout(HttpMethod.Patch, s_transactionPath);
+        using var unreachable = Standing("ready");
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Patch, s_transactionPath);
+
+        // When
+        var failed = await failing.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+        var timedOut = await timingOut.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+        var unreached = await unreachable.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then: whether Paddle canceled it is not known; a repeat reads it again
+        Assert.Equal((BillingOutcomes.Unavailable, null), (failed.Outcome, failed.ErrorCode));
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreached.Outcome);
+        Assert.Equal("Paddle failed PATCH /transactions/{id} with 502", Assert.Single(failing.Logs.Lines).Message);
+        Assert.Equal("Paddle timed out on PATCH /transactions/{id}", Assert.Single(timingOut.Logs.Lines).Message);
+        Assert.Equal("Paddle was unreachable on PATCH /transactions/{id}",
+            Assert.Single(unreachable.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\"}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"status\":null}}")]
+    public async Task GivenATransactionWithoutAStatus_WhenTheCheckoutIsCanceled_ThenItIsUnavailableAndNothingIsChanged(
+        string answer)
+    {
+        // Given: a 2xx the read cannot find a status in
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Equal($"GET {s_transactionPath}", Route(Assert.Single(stub.Requests)));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    public async Task GivenACancelAnsweredWithWhatIsNotJson_WhenTheCheckoutIsCanceled_ThenItIsUnavailable(string answer)
+    {
+        // Given: a 2xx that is not Paddle's answer
+        using var stub = Standing("draft");
+        stub.Handler.Answer(HttpMethod.Patch, s_transactionPath, HttpStatusCode.OK, answer, "text/html");
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal("Paddle answered PATCH /transactions/{id} with 200, but not what was asked",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task GivenNoIdempotencyKey_WhenTheCheckoutIsCanceled_ThenItIsRejectedWithoutCallingPaddle(string? key)
+    {
+        // Given (AF-07)
+        using var stub = Standing("ready");
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(TransactionId, key!, Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyMissing),
+            (result.Outcome, result.ErrorCode));
+        Assert.Null(result.Value);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAnIdempotencyKeyOf256Characters_WhenTheCheckoutIsCanceled_ThenItIsRejectedWithoutCallingPaddle()
+    {
+        // Given (AF-07): 255 characters pass, 256 do not
+        using var stub = Standing("paid");
+        var provider = stub.Provider();
+
+        // When
+        var tooLong = await provider.CancelCheckoutAsync(TransactionId, new string('k', 256), Token);
+        var sentBefore = stub.Requests.Count;
+        var longest = await provider.CancelCheckoutAsync(TransactionId, new string('k', 255), Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyTooLong),
+            (tooLong.Outcome, tooLong.ErrorCode));
+        Assert.Equal(0, sentBefore);
+        Assert.Equal(BillingOutcomes.Ok, longest.Outcome);
+        Assert.Single(stub.Requests);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task GivenAnIdThatNamesNoTransaction_WhenTheCheckoutIsCanceled_ThenItIsRejectedWithoutCallingPaddle(
+        string id)
+    {
+        // Given: an id that, as the last segment of the address, would name not one transaction but every
+        // transaction ("" and ".") or the API's root (".."): no request that changes something is sent there
+        using var stub = PaddleStub.Start();
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(id, CancelKey, Token);
+
+        // Then: refused as no transaction's id, with no code, since none is Paddle's and the core has none for an id
+        Assert.Equal((BillingOutcomes.Rejected, null), (result.Outcome, result.ErrorCode));
+        Assert.Null(result.Value);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAWrongKeyAndAnIdThatNamesNoTransaction_WhenTheCheckoutIsCanceled_ThenTheKeyIsAnsweredFirst()
+    {
+        // Given (FR-CL-13): the key is checked before anything else
+        using var stub = PaddleStub.Start();
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync("..", "", Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyMissing),
+            (result.Outcome, result.ErrorCode));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Theory]
+    [InlineData("...")]
+    [InlineData(".txn")]
+    [InlineData("%2E%2E")]
+    [InlineData(" ")]
+    public async Task GivenAnIdThatOnlyLooksLikeADotSegment_WhenTheCheckoutIsCanceled_ThenPaddleIsAsked(string id)
+    {
+        // Given: an id that stays one segment of the address is Paddle's to know or not
+        var path = PaddleStub.TransactionPath(id);
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, path, HttpStatusCode.NotFound, PaddleStub.Error("not_found"));
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(id, CancelKey, Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (result.Outcome, result.ErrorCode));
+        Assert.Equal($"GET {path}", Route(Assert.Single(stub.Requests)));
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenTheCheckoutIsCanceled_ThenTheyAreEscapedInBothRequests()
+    {
+        // Given: an id names one transaction, whatever it holds
+        const string id = "txn fake/0001?status=paid#x";
+        const string escaped = "/transactions/txn%20fake%2F0001%3Fstatus%3Dpaid%23x";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, escaped, HttpStatusCode.OK, PaddleStub.Transaction(id, "ready"));
+        stub.Handler.Answer(HttpMethod.Patch, escaped, HttpStatusCode.OK, PaddleStub.Transaction(id, "canceled"));
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync(id, CancelKey, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(CheckoutCancellationStates.Canceled, result.Value!.State);
+        Assert.Equal(new[] { $"GET {escaped}", $"PATCH {escaped}" }, Routes(stub));
+        Assert.All(stub.Requests, request => Assert.Equal("", request.Query));
+    }
+
+    [Fact]
+    public async Task GivenTheSameKeyAfterATimeout_WhenTheCheckoutIsCanceledAgain_ThenNothingIsChangedTwice()
+    {
+        // Given (BR-26): Paddle takes no idempotency key; the first cancel reached Paddle and its answer was lost
+        using var stub = Standing("ready");
+        stub.Handler.AnswerTimeout(HttpMethod.Patch, s_transactionPath);
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "canceled"));
+        var provider = stub.Provider();
+
+        // When
+        var first = await provider.CancelCheckoutAsync(TransactionId, CancelKey, Token);
+        var second = await provider.CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then: the repeat reads the transaction canceled and asks for nothing more
+        Assert.Equal(BillingOutcomes.Unavailable, first.Outcome);
+        Assert.Equal(BillingOutcomes.Ok, second.Outcome);
+        Assert.Equal(CheckoutCancellationStates.Canceled, second.Value!.State);
+        Assert.Equal(
+            new[] { $"GET {s_transactionPath}", $"PATCH {s_transactionPath}", $"GET {s_transactionPath}" },
+            Routes(stub));
+    }
+
+    [Fact]
+    public async Task GivenNoCheckoutId_WhenTheCheckoutIsCanceled_ThenTheArgumentIsRefused()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+
+        // Then: a programming error, not an answer of Paddle's
+        await Assert.ThrowsAsync<ArgumentNullException>(() =>
+            stub.Provider().CancelCheckoutAsync(null!, CancelKey, Token));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenTheCallersTokenIsCanceled_WhenTheCheckoutIsCanceled_ThenTheCancellationIsTheCallers()
+    {
+        // Given: the one way a call throws
+        using var stub = Standing("ready");
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Then
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, canceled.Token));
+    }
+
+    [Theory]
+    [InlineData("draft")]
+    [InlineData("ready")]
+    public async Task GivenAnOpenStatusTheKitQueuesForACancel_WhenACheckoutIsCanceled_ThenTheStubAnswersBothRequests(
+        string status)
+    {
+        // Given: the stub as the conformance kit programs it: what the checkout the next cancel names is, with an
+        // expiry, which Paddle's transactions have none of
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.CancelCheckout,
+            StubAnswer.Status(status, DateTimeOffset.UnixEpoch.AddHours(23)));
+
+        // When
+        var result = await provider.CancelCheckoutAsync("txn_fake_kit_0001", CancelKey, Token);
+
+        // Then: the read reports the transaction open, and the stub lets it be canceled
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(CheckoutCancellationStates.Canceled, result.Value!.State);
+        Assert.Null(result.Value.ExpiresAt);
+        Assert.Equal(new[] { "GET /transactions/txn_fake_kit_0001", "PATCH /transactions/txn_fake_kit_0001" },
+            Routes(stub));
+
+        // And: both requests are calls of the cancel, neither with a key, and the answer is used up
+        Assert.Equal(2, stub.Calls.Count);
+        Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.CancelCheckout), call));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+
+        var again = await provider.CancelCheckoutAsync("txn_fake_kit_0001", CancelKey, Token);
+
+        Assert.Equal(BillingOutcomes.Unavailable, again.Outcome);
+        Assert.Equal(ProviderOperations.GetCheckoutState, stub.Calls[^1].Operation);
+        Assert.Single(stub.Handler.UnmatchedRequests);
+    }
+
+    [Theory]
+    [InlineData("billed", CheckoutCancellationStates.AlreadyPaid)]
+    [InlineData("paid", CheckoutCancellationStates.AlreadyPaid)]
+    [InlineData("completed", CheckoutCancellationStates.AlreadyPaid)]
+    [InlineData("past_due", CheckoutCancellationStates.AlreadyPaid)]
+    [InlineData("canceled", CheckoutCancellationStates.Canceled)]
+    public async Task GivenAClosedStatusTheKitQueuesForACancel_WhenACheckoutIsCanceled_ThenItsOneReadUsesTheAnswerUp(
+        string status, CheckoutCancellationStates ended)
+    {
+        // Given: two cancels, each told what its checkout is
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.CancelCheckout, StubAnswer.Status(status));
+        stub.Answer(ProviderOperations.CancelCheckout, StubAnswer.Status("draft"));
+
+        // When
+        var closed = await provider.CancelCheckoutAsync("txn_fake_kit_0001", CancelKey, Token);
+        var open = await provider.CancelCheckoutAsync("txn_fake_kit_0002", "cancel-key-2", Token);
+
+        // Then: the first cancel reads and stops; the second gets the answer queued after it
+        Assert.Equal((BillingOutcomes.Ok, ended), (closed.Outcome, closed.Value!.State));
+        Assert.Equal((BillingOutcomes.Ok, CheckoutCancellationStates.Canceled), (open.Outcome, open.Value!.State));
+        Assert.Equal(
+            new[]
+            {
+                "GET /transactions/txn_fake_kit_0001", "GET /transactions/txn_fake_kit_0002",
+                "PATCH /transactions/txn_fake_kit_0002"
+            }, Routes(stub));
+        Assert.All(stub.Calls, call => Assert.Equal(ProviderOperations.CancelCheckout, call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnOkAnswerTheKitQueuesForACancel_WhenACheckoutIsCanceled_ThenItIsAnOpenTransactionCanceled()
+    {
+        // Given: Ok says no status, so the transaction is as it was created, and Paddle cancels it
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.CancelCheckout, StubAnswer.Ok());
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync("txn_fake_kit_0001", CancelKey, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(CheckoutCancellationStates.Canceled, result.Value!.State);
+        Assert.Equal(2, stub.Calls.Count);
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAStatusOfTheKitsOwnQueuedForACancel_WhenACheckoutIsCanceled_ThenItIsReportedAsGiven()
+    {
+        // Given: a status Paddle does not document, which no cancel follows with a request
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.CancelCheckout, StubAnswer.Status("kit-status-0001"));
+
+        // When
+        var result = await stub.Provider().CancelCheckoutAsync("txn_fake_kit_0001", CancelKey, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.EndsWith("does not map: kit-status-0001", Assert.Single(stub.Logs.Lines).Message);
+        Assert.Equal(new StubCall(ProviderOperations.CancelCheckout), Assert.Single(stub.Calls));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenEachFailureTheKitQueues_WhenACheckoutIsCanceled_ThenItsFirstRequestFailsInPaddlesForm()
+    {
+        // Given: the kit's neutral answers, each used up by the read a cancel starts with
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        StubAnswer[] answers =
+        [
+            StubAnswer.ClientError("kit_refused"), StubAnswer.ServerError(), StubAnswer.Timeout(),
+            StubAnswer.NetworkFailure(), StubAnswer.NotWhatWasAsked()
+        ];
+        var results = new List<BillingResult<CheckoutCancellation>>();
+
+        // When
+        foreach (var answer in answers)
+        {
+            stub.Answer(ProviderOperations.CancelCheckout, answer);
+            results.Add(await provider.CancelCheckoutAsync($"txn_fake_kit_{results.Count:D4}", CancelKey, Token));
+        }
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused"), (results[0].Outcome, results[0].ErrorCode));
+        Assert.All(results.Skip(1), result => Assert.Equal(BillingOutcomes.Unavailable, result.Outcome));
+        Assert.Equal(Enumerable.Repeat(ProviderOperations.CancelCheckout, 5),
+            stub.Calls.Select(call => call.Operation));
+        Assert.All(stub.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnAnswerQueuedForACancelAndThenOneForARead_WhenEachIsCalledInTurn_ThenEachGetsItsOwn()
+    {
+        // Given: the kit queues an answer just before the call it is for. A read of a transaction belongs to the
+        // cancel while a cancel's answer waits, and is a read of a checkout's state once it is used up
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+
+        // When
+        stub.Answer(ProviderOperations.CancelCheckout, StubAnswer.Status("ready"));
+        var canceled = await provider.CancelCheckoutAsync("txn_fake_kit_0001", CancelKey, Token);
+        stub.Answer(ProviderOperations.GetCheckoutState, StubAnswer.Status("paid"));
+        var read = await provider.GetCheckoutStateAsync("txn_fake_kit_0001", Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, CheckoutCancellationStates.Canceled),
+            (canceled.Outcome, canceled.Value!.State));
+        Assert.Equal((BillingOutcomes.Ok, "paid"), (read.Outcome, read.Value!.RawStatus));
+        Assert.Equal(
+            new[]
+            {
+                ProviderOperations.CancelCheckout, ProviderOperations.CancelCheckout,
+                ProviderOperations.GetCheckoutState
+            }, stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenNoAnswerQueued_WhenACheckoutIsCanceledOverTheHandlersOwnAnswers_ThenItsCallsAreRecorded()
+    {
+        // Given: a test that programs Paddle's answers itself, as the package's own tests do
+        using var stub = Standing("ready");
+        Cancels(stub);
+
+        // When
+        await stub.Provider().CancelCheckoutAsync(TransactionId, CancelKey, Token);
+
+        // Then: with no cancel's answer waiting, the read is recorded as a read; the request that cancels is the
+        // cancel's whatever waits
+        Assert.Equal(new[] { ProviderOperations.GetCheckoutState, ProviderOperations.CancelCheckout },
+            stub.Calls.Select(call => call.Operation));
+    }
+
+    [Theory]
     [InlineData(ProviderOperations.ChangePlan, "UC-05")]
     [InlineData(ProviderOperations.ChangeQuantity, "UC-06")]
     [InlineData(ProviderOperations.CancelSubscription, "UC-07")]

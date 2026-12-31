@@ -39,6 +39,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refused API key are Rejected with Paddle's error code; a failure, a timeout, an unreachable Paddle and an answer
   without a status are Unavailable. Any other status is Unavailable too, never a guess, and is logged as a warning
   with the path template and that status, without the transaction's id.
+- Canceling a checkout (UC-04, #5): `CancelCheckoutAsync` reads the checkout's Paddle transaction and, while it is
+  still open (`draft` or `ready`), sets its status to `canceled`, answering Canceled. A transaction already
+  `canceled` answers Canceled, and one that is `billed`, `paid`, `completed` or `past_due` answers AlreadyPaid, with
+  nothing changed; Paddle's transactions do not expire, so a cancel never answers AlreadyExpired or NotCancelable.
+  A missing or over-long idempotency key is Rejected with the library's `billing.` code before Paddle is called, and
+  the key is not sent, since Paddle takes none: a cancel repeated after a timeout reads the transaction canceled and
+  changes nothing again. An id that is empty, `.` or `..`, which names no transaction, is Rejected with no error
+  code before Paddle is called. Paddle's refusal of the read, as for an id it does not know, or of the cancel, as
+  for a transaction it created for a subscription, is Rejected with Paddle's error code; a failure, a timeout and
+  an unreachable Paddle are Unavailable, and so is a transaction in any other status, which is logged and never
+  guessed. The test project now runs the conformance kit's checkout suite.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.
