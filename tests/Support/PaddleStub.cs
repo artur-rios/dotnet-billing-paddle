@@ -23,7 +23,7 @@ namespace ArturRios.Billing.Paddle.Tests.Support;
 ///         operation is turned into Paddle's route and JSON body when that operation's next request arrives, whatever
 ///         id the request names, and each request is recorded in <see cref="Calls" /> under its operation. A status
 ///         queued for a read of a checkout is the status of the transaction that read names, reported exactly as given,
-///         one of Paddle's or not. Each use case adds the routes of its operations (<see cref="OperationOf" />,
+///         one of Paddle's or not. Each of the kit's nine operations has its route (<see cref="OperationOf" />,
 ///         <see cref="Serve" />). The bodies of Paddle's events (<see cref="SubscriptionEventBody" />,
 ///         <see cref="PurchaseEventBody" />, <see cref="MalformedEventBody" />) are <see cref="PaddleEvents" />',
 ///         in the kit's terms: writing one is no call, and records none.
@@ -67,6 +67,14 @@ namespace ArturRios.Billing.Paddle.Tests.Support;
 ///         path alone says it is a portal session's: one under a customer's id, where the list of customers itself
 ///         is searched and added to by a checkout.
 ///     </para>
+///     <para>
+///         An Ok answer queued for a read of the prices lists them: to each request, the stub answers one page, the
+///         last, with a price for every id the request asks for that <see cref="Prices" /> holds, each of
+///         <see cref="PriceMinorUnits" /> in <see cref="PriceCurrency" />, as Paddle lists only the prices asked for
+///         that the account has. The package may ask for its prices in more than one request: the answer serves
+///         each of them, and is used up by the one after which every id of <see cref="Prices" /> has been asked
+///         for.
+///     </para>
 /// </remarks>
 public sealed class PaddleStub : IBillingProviderStub, IDisposable
 {
@@ -78,6 +86,9 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     /// <summary>Where subscriptions are: one is read and changed under it, by its id.</summary>
     public const string SubscriptionsPath = "/subscriptions";
+
+    /// <summary>Where prices are listed.</summary>
+    public const string PricesPath = "/prices";
 
     /// <summary>Paddle's code for a customer created with an email another customer has.</summary>
     public const string CustomerAlreadyExists = "customer_already_exists";
@@ -104,6 +115,18 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     /// </summary>
     public const string PortalOverviewUrl = $"{PortalUrl}?action=overview&token={PortalToken}";
 
+    /// <summary>
+    ///     The one currency the prices the stub lists for the kit are in: a Paddle price has one
+    ///     <c>unit_price</c>, in one currency, and the fixture declares this one.
+    /// </summary>
+    public const string PriceCurrency = "USD";
+
+    /// <summary>
+    ///     What each price the stub lists for the kit costs, as Paddle writes an amount: a string of digits, in the
+    ///     currency's minor units.
+    /// </summary>
+    public const string PriceMinorUnits = "2900";
+
     // What follows a subscription's id in the address it is canceled at.
     private const string CancelSegment = "/cancel";
 
@@ -119,6 +142,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     private readonly List<StubCall> _calls = [];
     private readonly Dictionary<ProviderOperations, Queue<StubAnswer>> _answers = [];
     private readonly Dictionary<string, string> _customers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pricesAsked = new(StringComparer.Ordinal);
     private readonly List<ServiceProvider> _services = [];
     private int _made;
 
@@ -205,15 +229,6 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     public void Answer(ProviderOperations operation, StubAnswer answer)
     {
         ArgumentNullException.ThrowIfNull(answer);
-
-        if (operation is not (ProviderOperations.CreateCheckout or ProviderOperations.GetCheckoutState
-            or ProviderOperations.CancelCheckout or ProviderOperations.ChangePlan
-            or ProviderOperations.ChangeQuantity or ProviderOperations.CancelSubscription
-            or ProviderOperations.GetSubscriptionState or ProviderOperations.CreatePortalSession))
-        {
-            throw new NotSupportedException(
-                $"{UseCaseOf(operation)} adds the stub's route for {operation}; the stub has none yet.");
-        }
 
         lock (_gate)
         {
@@ -381,6 +396,71 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
             ["created_at"] = PaddleEvents.OccurredAt
         });
 
+    /// <summary>
+    ///     A price as Paddle lists it, with the fields the package reads and those around them: its
+    ///     <c>unit_price</c>, the amount a string of digits in the currency's minor units, and the overrides Paddle
+    ///     sells it at in other countries, which the package does not report.
+    /// </summary>
+    public static Dictionary<string, object?> PriceEntity(string id, string amount = PriceMinorUnits,
+        string currency = PriceCurrency, string? interval = "month")
+    {
+        var overrides = new[]
+        {
+            new Dictionary<string, object?>
+            {
+                ["country_codes"] = new[] { "BR" },
+                ["unit_price"] = new Dictionary<string, object?> { ["amount"] = "14900", ["currency_code"] = "BRL" }
+            }
+        };
+
+        return new Dictionary<string, object?>
+        {
+            ["id"] = id,
+            ["product_id"] = "pro_fake_stub",
+            ["type"] = "standard",
+            ["description"] = "A price of the stub's.",
+            ["name"] = null,
+            ["billing_cycle"] = interval is null
+                ? null
+                : new Dictionary<string, object?> { ["interval"] = interval, ["frequency"] = 1 },
+            ["trial_period"] = null,
+            ["tax_mode"] = "account_setting",
+            ["unit_price"] = new Dictionary<string, object?> { ["amount"] = amount, ["currency_code"] = currency },
+            ["unit_price_overrides"] = overrides,
+            ["quantity"] = new Dictionary<string, object?> { ["minimum"] = 1, ["maximum"] = 100 },
+            ["status"] = "active",
+            ["custom_data"] = null
+        };
+    }
+
+    /// <summary>
+    ///     A page of prices as Paddle answers a listing: the prices, and <c>meta.pagination</c> with whether another
+    ///     page follows and the address Paddle gives for it, which it always writes, on the last page too, and which
+    ///     the package never asks for: by default one of Paddle's own, after the page's last price.
+    /// </summary>
+    public static string PricePage(IEnumerable<Dictionary<string, object?>> prices, bool hasMore = false,
+        string? next = null)
+    {
+        var listed = prices.ToList();
+        var last = listed.Count == 0 ? null : listed[^1].GetValueOrDefault("id") as string;
+
+        return JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["data"] = listed,
+            ["meta"] = new Dictionary<string, object?>
+            {
+                ["request_id"] = "req_fake_stub",
+                ["pagination"] = new Dictionary<string, object?>
+                {
+                    ["per_page"] = 50,
+                    ["next"] = next ?? $"https://sandbox-api.paddle.com/prices?after={last}",
+                    ["has_more"] = hasMore,
+                    ["estimated_total"] = listed.Count
+                }
+            }
+        }, s_json);
+    }
+
     /// <summary>A customer as Paddle answers the one it created.</summary>
     public static string Customer(string id, string email) => Data(CustomerEntity(id, email));
 
@@ -495,7 +575,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
             if (_answers.TryGetValue(operation, out var queue) && queue.Count > 0)
             {
-                Serve(operation, queue, method, path, query["email"], sent);
+                Serve(operation, queue, method, path, query["email"], query["id"], sent);
             }
         }
     }
@@ -509,7 +589,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     // subscription is canceled is that same read, and is told apart the same way: it is the state's while the kit's
     // answer for a quantity change does not wait and its own does. A cancellation of a subscription has an address
     // of its own, and so has the creation of a customer's portal session, under that customer's id: the list of
-    // customers itself is a checkout's.
+    // customers itself is a checkout's. A listing of prices is a read of the prices, whatever its query asks for.
     private ProviderOperations? OperationOf(HttpMethod method, string path) => (method.Method, path) switch
     {
         ("POST", TransactionsPath) => ProviderOperations.CreateCheckout,
@@ -525,6 +605,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         ("GET" or "PATCH", _) when SubscriptionIdIn(path) is not null => ProviderOperations.ChangePlan,
         ("POST", _) when CancellationIdIn(path) is not null => ProviderOperations.CancelSubscription,
         ("POST", _) when PortalCustomerIdIn(path) is not null => ProviderOperations.CreatePortalSession,
+        ("GET", PricesPath) => ProviderOperations.GetPrices,
         _ => null
     };
 
@@ -593,22 +674,31 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     // cancel, the request that cancels, or the read before it when that read reports a transaction Paddle does not
     // cancel, which no request follows; for a plan change or a quantity change, the request that replaces the
     // items, after the read; the one request of a subscription's cancellation; the one read of whether a
-    // subscription is canceled; and the one request that creates a portal session.
+    // subscription is canceled; the one request that creates a portal session; and, for a read of the prices, the
+    // listing after which every price id of the stub's map has been asked for, in that request or in those before
+    // it, or a listing that asks for all of them by naming none.
     private void Serve(ProviderOperations operation, Queue<StubAnswer> queue, HttpMethod method, string path,
-        string? emailAsked, JsonElement sent)
+        string? emailAsked, string? idsAsked, JsonElement sent)
     {
         var answer = queue.Peek();
+        var asked = idsAsked?.Split(',', StringSplitOptions.RemoveEmptyEntries);
         var ends = operation switch
         {
             ProviderOperations.CreateCheckout => path == TransactionsPath,
             ProviderOperations.CancelCheckout => method == HttpMethod.Patch || !Cancelable(StatusOf(answer)),
             ProviderOperations.ChangePlan or ProviderOperations.ChangeQuantity => method == HttpMethod.Patch,
+            ProviderOperations.GetPrices => EveryPriceIsAsked(asked),
             _ => true
         };
 
         if (ends || answer.Kind is not (StubAnswerKinds.Ok or StubAnswerKinds.Status))
         {
             queue.Dequeue();
+
+            if (operation == ProviderOperations.GetPrices)
+            {
+                _pricesAsked.Clear();
+            }
         }
 
         switch (answer.Kind)
@@ -652,6 +742,10 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
                 else if (operation == ProviderOperations.CreatePortalSession)
                 {
                     Open(method, path, sent);
+                }
+                else if (operation == ProviderOperations.GetPrices)
+                {
+                    List(method, path, asked);
                 }
                 else if (method == HttpMethod.Get && operation != ProviderOperations.CreateCheckout)
                 {
@@ -732,6 +826,37 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
             PortalSession(PortalCustomerIdIn(path)!, named, id: $"cpls_fake_stub_{++_made:D4}"));
     }
 
+    // Whether, with the ids a listing asks for, every price id of the stub's map has been asked for under the answer
+    // that waits. A listing that names no id asks for every price there is.
+    private bool EveryPriceIsAsked(string[]? asked)
+    {
+        if (asked is null)
+        {
+            return true;
+        }
+
+        _pricesAsked.UnionWith(asked);
+
+        return Prices.ProviderIds.All(_pricesAsked.Contains);
+    }
+
+    // Paddle listing prices: one page, the last, with each price the stub's map holds that the request asks for, or
+    // every one of them when it names none, in the stub's amount and currency; a plan's with its billing cycle, a
+    // one-off product's with none.
+    private void List(HttpMethod method, string path, string[]? asked)
+    {
+        var listed = Prices.ProviderIds
+            .Where(id => asked is null || asked.Contains(id))
+            .Select(id => PriceEntity(id, interval: Prices.Find(id)!.Cycle switch
+            {
+                BillingCycles.Monthly => "month",
+                BillingCycles.Yearly => "year",
+                _ => null
+            }));
+
+        Handler.Answer(method, path, HttpStatusCode.OK, PricePage(listed));
+    }
+
     // Paddle accepting a request of a checkout: the customer with the email asked, if the stub has one; a new
     // customer, or a conflict when the email is taken; and the transaction, opening on the address the request gave.
     private void Accept(HttpMethod method, string path, string? emailAsked, JsonElement sent)
@@ -792,12 +917,6 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     private static string? Text(JsonElement element, string name) =>
         Member(element, name) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
-
-    private static string UseCaseOf(ProviderOperations operation) => operation switch
-    {
-        ProviderOperations.GetPrices => "UC-10",
-        _ => "A later use case"
-    };
 
     // In front of Handler: it shows the stub each request before Handler answers it.
     private sealed class Router(PaddleStub stub) : DelegatingHandler(stub.Handler)

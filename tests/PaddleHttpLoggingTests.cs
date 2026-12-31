@@ -31,6 +31,9 @@ public sealed class PaddleHttpLoggingTests
         "https://sandbox-customer-portal.paddle.com/cpl_fake_portal_not_to_be_logged?action=overview" +
         $"&token={PortalToken}";
 
+    // The id of a price Paddle lists last on a page, which the next page is asked for after.
+    private const string PriceCursor = "pri_fake_cursor_not_to_be_logged";
+
     private static readonly CheckoutRequest s_checkout = CheckoutRequest.ForSubscription("starter",
         BillingCycles.Monthly, Reference, CheckoutStyles.Embedded, customerId: CustomerId, couponCode: "launch");
 
@@ -79,6 +82,9 @@ public sealed class PaddleHttpLoggingTests
     private static Task<BillingResult<Uri>> OpenPortalAsync(PaddleStub stub, string? subscriptionId = SubscriptionId) =>
         stub.Provider().CreatePortalSessionAsync(CustomerId, subscriptionId, Token);
 
+    private static Task<BillingResult<IReadOnlyList<Price>>> ReadPricesAsync(PaddleStub stub) =>
+        stub.Provider().GetPricesAsync(Token);
+
     // The one line a failed call logs: a warning of the client's, with nothing but what its message shows.
     private static CapturedLog TheLine(PaddleStub stub, params string[] arguments)
     {
@@ -107,7 +113,8 @@ public sealed class PaddleHttpLoggingTests
                      PaddleEvents.CustomerId, PaddleSettings.StarterMonthly, PaddleSettings.GrowthYearly,
                      PaddleSettings.LaunchDiscount, PaddleSettings.CheckoutUrl, "sandbox-api.paddle.com", "custom_data",
                      "price_id", PortalToken, "customer-portal.paddle.com", "cpl_fake_portal_not_to_be_logged",
-                     PaddleStub.PortalToken, "subscription_ids"
+                     PaddleStub.PortalToken, "subscription_ids", PaddleSettings.Ebook, PriceCursor, "per_page",
+                     "after=", "?id"
                  })
         {
             Assert.DoesNotContain(sensitive, logged);
@@ -1137,6 +1144,97 @@ public sealed class PaddleHttpLoggingTests
         // Then
         Assert.Equal(BillingOutcomes.Rejected, result.Outcome);
         Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAReadOfThePricesPaddleRefuses_WhenItIsLogged_ThenThePriceIdsItAskedForAreNot()
+    {
+        // Given: Paddle's refusal names the key's fault in its detail, which is never read
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.Forbidden,
+            $"{{\"error\":{{\"code\":\"forbidden\",\"detail\":\"{PaddleSettings.ApiKey} may not read " +
+            $"{PaddleSettings.StarterMonthly}.\"}}}}");
+
+        // When
+        var result = await ReadPricesAsync(stub);
+
+        // Then (FR-CL-09, FR-CL-10): the path alone, never the address the request went to, whose query names every
+        // price id of the map
+        Assert.Equal(BillingOutcomes.Rejected, result.Outcome);
+        var request = Assert.Single(stub.Requests);
+        Assert.Contains(PaddleSettings.StarterMonthly, request.Query);
+        Assert.Contains("per_page", request.Query);
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused GET /prices with 403 forbidden", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAReadOfThePricesThatFails_WhenItIsLogged_ThenOnlyTheMethodThePathAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on the second page of a listing, which is
+        // asked for after the last price of the first
+        var first = PaddleStub.PricePage([PaddleStub.PriceEntity(PriceCursor)], true);
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, first);
+        failing.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.BadGateway,
+            $"{{\"echo\":\"{PaddleSettings.ApiKey} {PaddleSettings.StarterMonthly} {PriceCursor}\"}}");
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, first);
+        timingOut.Handler.AnswerTimeout(HttpMethod.Get, PaddleStub.PricesPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, first);
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Get, PaddleStub.PricesPath);
+
+        // When
+        await ReadPricesAsync(failing);
+        await ReadPricesAsync(timingOut);
+        await ReadPricesAsync(unreachable);
+
+        // Then: the page that read logs nothing, and the one that did not, neither its filter nor its cursor
+        Assert.Contains($"after={PriceCursor}", failing.Requests[1].Query);
+        Assert.Equal("Paddle failed GET /prices with 502", TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on GET /prices", TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on GET /prices", TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenAListingWithAPriceThatCannotBeRead_WhenItIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given: a price of the map with an amount that is no whole number of minor units
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, PaddleStub.PricePage(
+        [
+            PaddleStub.PriceEntity(PaddleSettings.Ebook, "19.00", interval: null), PaddleStub.PriceEntity(PriceCursor)
+        ]));
+
+        // When
+        var result = await ReadPricesAsync(stub);
+
+        // Then: that the answer was not what was asked, and neither the price's id nor what its amount was
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered GET /prices with 200, but not what was asked", line.Message);
+        Assert.DoesNotContain("19.00", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenPricesThatAreRead_WhenPaddleAnswersEveryPage_ThenNothingIsLogged()
+    {
+        // Given: two pages, both read
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, PaddleStub.PricePage(
+            [PaddleStub.PriceEntity(PaddleSettings.Ebook, interval: null), PaddleStub.PriceEntity(PriceCursor)], true));
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK,
+            PaddleStub.PricePage([PaddleStub.PriceEntity(PaddleSettings.StarterMonthly)]));
+
+        // When
+        var result = await ReadPricesAsync(stub);
+
+        // Then: the package logs only failures, and the client factory logs nothing (FR-CL-10, FR-CL-11)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(2, result.Value!.Count);
+        Assert.Equal(2, stub.Requests.Count);
         Assert.Empty(stub.Logs.Lines);
     }
 }

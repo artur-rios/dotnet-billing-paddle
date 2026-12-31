@@ -59,14 +59,16 @@ settings types with no behaviour beyond their checks, which the options tests co
 `PaddleConformanceTests` derives the conformance kit's suites, each with one empty class over
 `PaddleFixture`, with nothing overridden and no check left out. A suite is derived in the use case after
 which everything it calls exists: UC-01 derives `SettingsConformance`, UC-04 `CheckoutConformance`, UC-11
-`WebhookConformance` and `ReferenceProofConformance`, UC-08 `SubscriptionConformance`, and
-`PortalAndPriceConformance` and `BillingResultConformance` follow with the use cases that complete them.
-Every check of every suite also fails when the provider logged an id, a reference, a key, a secret or a
-webhook body.
+`WebhookConformance` and `ReferenceProofConformance`, UC-08 `SubscriptionConformance`, and UC-10, the last use
+case built, `PortalAndPriceConformance` and `BillingResultConformance`. All seven are derived, and no check of
+the package's own stands in for one of the kit's. Every check of every suite also fails when the provider
+logged an id, a reference, a key, a secret or a webhook body.
 
 `PaddleFixture` holds the capability declaration (NFR-07). It declares that Paddle takes no idempotency
 keys (BR-26): the kit checks that a missing or over-long key is refused, and does not expect a key to
-reach the stub.
+reach the stub. It declares one currency, the one `PaddleStub` lists its prices in: a Paddle price is
+reported with the one amount of its `unit_price` (FR-PR-04), so the kit looks for that one currency in
+every price.
 
 ## 4. Test project layout
 

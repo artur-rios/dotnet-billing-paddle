@@ -165,9 +165,9 @@ graph LR
 | --- | --- |
 | FR-PR-01 | The system shall read the prices of every price id in the price map (`GET /prices` filtered by id), following Paddle's pagination until every page is read. |
 | FR-PR-02 | The system shall report each returned price under the plan code and cycle, or the one-off product code, its price id maps to, with no cycle for a one-off product. |
-| FR-PR-03 | The system shall leave out a returned price whose id is not in the price map. |
+| FR-PR-03 | The system shall leave out a returned price whose id is not in the price map, whatever its amount and currency. |
 | FR-PR-04 | The system shall report each price as a `Price` with one `PriceAmount`: `unit_price.amount` as a whole number of minor units, and `unit_price.currency_code` as the currency. |
-| FR-PR-05 | The system shall answer Unavailable when a returned price lacks a readable id, amount or currency. |
+| FR-PR-05 | The system shall answer Unavailable when a returned price lacks a readable id, or when a returned price whose id is in the price map lacks a readable amount or currency. |
 
 ### 3.7 Webhook Reading (WH)
 

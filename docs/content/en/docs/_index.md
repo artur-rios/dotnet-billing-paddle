@@ -12,8 +12,8 @@ webhooks. Paddle is the merchant of record: it sells to the customer and handles
 
 > The package registers the provider from the app's settings, starts checkouts, reads where a checkout stands,
 > cancels one, changes a subscription's plan and its quantity, cancels a subscription, reads whether one is
-> canceled, opens the customer portal, and reads Paddle's signed webhooks; reading prices comes next, and it is not
-> on nuget.org until its first release. The
+> canceled, opens the customer portal, reads the prices of the plans and products the app maps, and reads Paddle's
+> signed webhooks: every operation of the contract. It is not on nuget.org until its first release. The
 > [specifications](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/src/branch/develop/docs/requirements)
 > are the reference for how it behaves.
 

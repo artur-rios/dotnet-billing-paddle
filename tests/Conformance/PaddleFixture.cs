@@ -81,7 +81,10 @@ public sealed class PaddleFixture : IBillingProviderFixture
             new DocumentedStatus<CheckoutStates>("canceled", CheckoutStates.Canceled)
         ],
         WebhookTolerance = TimeSpan.FromMinutes(5),
-        Currencies = ["USD"],
+
+        // A Paddle price has one unit_price, in one currency, and the package reports that one amount (FR-PR-04):
+        // the stub lists every price in this currency.
+        Currencies = [PaddleStub.PriceCurrency],
         TakesIdempotencyKeys = false
     };
 

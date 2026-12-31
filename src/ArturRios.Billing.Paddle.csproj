@@ -27,7 +27,7 @@
     <InternalsVisibleTo Include="ArturRios.Billing.Paddle.Tests" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="ArturRios.Billing" Version="0.3.0" />
+    <PackageReference Include="ArturRios.Billing" Version="0.4.0" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
     <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.16" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
