@@ -14,7 +14,8 @@ namespace ArturRios.Billing.Paddle.Tests;
 ///     writes the bodies of Paddle's events for the conformance kit (<see cref="PaddleSignatureTests" /> and
 ///     <see cref="PaddleWebhookReaderTests" /> hold the reading itself). UC-05: the app changes a subscription's plan,
 ///     whose items are replaced with the new plan's price at the quantity the subscription is read to have (FR-SU-01,
-///     FR-SU-02, FR-SU-05).
+///     FR-SU-02, FR-SU-05). UC-06: the app changes a subscription's quantity, whose items are replaced with the price
+///     the subscription is read to have at the new quantity (FR-SU-03 – FR-SU-05).
 /// </summary>
 [Trait("Category", "Unit")]
 public sealed class PaddleBillingProviderTests
@@ -22,6 +23,7 @@ public sealed class PaddleBillingProviderTests
     private const string Key = "checkout-key-1";
     private const string CancelKey = "cancel-key-1";
     private const string PlanKey = "plan-key-1";
+    private const string QuantityKey = "quantity-key-1";
     private const string Reference = "order-1";
     private const string Email = "ada@example.com";
     private const string TransactionId = "txn_fake_0001";
@@ -99,6 +101,19 @@ public sealed class PaddleBillingProviderTests
     private static Task<BillingResult<bool>> ChangeAsync(PaddleStub stub, string planCode = "growth",
         BillingCycles cycle = BillingCycles.Yearly, string id = SubscriptionId, string key = PlanKey) =>
         stub.Provider().ChangePlanAsync(id, planCode, cycle, key, Token);
+
+    // A change of the subscription's quantity to five seats, unless the test says otherwise.
+    private static Task<BillingResult<bool>> ChangeQuantityAsync(PaddleStub stub, int quantity = 5,
+        string id = SubscriptionId, string key = QuantityKey) =>
+        stub.Provider().ChangeQuantityAsync(id, quantity, key, Token);
+
+    // The one item a request that replaces a subscription's items sent: its price and its quantity.
+    private static (string? PriceId, int Quantity) ItemSent(RecordedRequest request)
+    {
+        var item = Assert.Single(Body(request).GetProperty("items").EnumerateArray());
+
+        return (item.GetProperty("price_id").GetString(), item.GetProperty("quantity").GetInt32());
+    }
 
     private static void FindsCustomers(PaddleStub stub, params (string Id, string Email)[] found) =>
         stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK, PaddleStub.Customers(found));
@@ -2690,15 +2705,669 @@ public sealed class PaddleBillingProviderTests
         // When
         await ChangeAsync(stub);
 
-        // Then: the read of a subscription and the request that replaces its items are the plan change's, the one
-        // operation that makes them yet
+        // Then: the read of a subscription and the request that replaces its items are recorded as a plan change's
+        // while no answer of the kit's waits for a quantity change, which makes the same two requests
         Assert.Equal(new[] { ProviderOperations.ChangePlan, ProviderOperations.ChangePlan },
             stub.Calls.Select(call => call.Operation));
         Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.ChangePlan), call));
     }
 
+    [Fact]
+    public async Task GivenASubscription_WhenTheAppChangesItsQuantity_ThenItsItemIsReplacedWithItsPriceAtThatQuantity()
+    {
+        // Given (UC-06, main flow): a subscription to the starter plan, monthly, for three seats
+        using var stub = Subscribed(PaddleSettings.StarterMonthly, 3);
+        Changes(stub, PaddleSettings.StarterMonthly, 5);
+
+        // When
+        var result = await stub.Provider().ChangeQuantityAsync(SubscriptionId, 5, QuantityKey, Token);
+
+        // Then (step 5)
+        Assert.Equal((BillingOutcomes.Ok, true, null), (result.Outcome, result.Value, result.ErrorCode));
+
+        // And: the subscription is read, then its items replaced with the price it had at the new quantity, prorated
+        // and charged at once, and nothing else (steps 3 and 4, FR-SU-04, FR-SU-05)
+        Assert.Equal(new[] { $"GET {s_subscriptionPath}", $"PATCH {s_subscriptionPath}" }, Routes(stub));
+        Assert.Equal(("", null), (stub.Requests[0].Query, stub.Requests[0].Body));
+        Assert.Equal("", stub.Requests[1].Query);
+        Assert.Equal(
+            "{\"items\":[{\"price_id\":\"pri_fake_starter_monthly\",\"quantity\":5}]," +
+            "\"proration_billing_mode\":\"prorated_immediately\"}", stub.Requests[1].Body);
+        Assert.StartsWith("application/json", stub.Requests[1].Headers["Content-Type"]);
+
+        // And: each request carries the API key, and neither the app's key, which Paddle takes none of (FR-CL-12,
+        // FR-CL-13)
+        Assert.All(stub.Requests, request =>
+        {
+            Assert.Equal($"Bearer {PaddleSettings.ApiKey}", request.Headers["Authorization"]);
+            Assert.DoesNotContain(request.Headers.Keys,
+                name => name.Contains("idempotency", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(request.Headers,
+                header => header.Value.Contains(QuantityKey, StringComparison.Ordinal));
+        });
+        Assert.DoesNotContain(QuantityKey, stub.Requests[1].Body!);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
     [Theory]
-    [InlineData(ProviderOperations.ChangeQuantity, "UC-06")]
+    [InlineData(3, 1)]
+    [InlineData(3, 4)]
+    [InlineData(1, 2)]
+    [InlineData(40, 2500)]
+    [InlineData(1, int.MaxValue)]
+    public async Task GivenAQuantityOfAtLeastOne_WhenTheQuantityChanges_ThenItIsSentWhateverTheSubscriptionHad(
+        int had, int asked)
+    {
+        // Given (steps 2 and 4): fewer seats or more; whether the price allows that many is Paddle's to say (AF-02)
+        using var stub = Subscribed(PaddleSettings.GrowthYearly, had);
+        Changes(stub, PaddleSettings.GrowthYearly, asked);
+
+        // When
+        var result = await ChangeQuantityAsync(stub, asked);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Equal((PaddleSettings.GrowthYearly, asked), ItemSent(stub.Requests[1]));
+    }
+
+    [Theory]
+    [InlineData(PaddleSettings.StarterYearly)]
+    [InlineData(PaddleSettings.ScaleMonthly)]
+    [InlineData(PaddleEvents.UnmappedPriceId)]
+    public async Task GivenASubscriptionOfAnyPrice_WhenTheQuantityChanges_ThenThePriceIsKeptAsPaddleReportedIt(
+        string priceId)
+    {
+        // Given (step 3, FR-SU-05): Paddle replaces the whole item list, so the price must be sent again. It is the
+        // one Paddle reports, never one resolved from the price map: a price the map does not hold is kept too
+        using var stub = Subscribed(priceId, 2);
+        Changes(stub, priceId, 6);
+
+        // When
+        var result = await ChangeQuantityAsync(stub, 6);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Equal((priceId, 6), ItemSent(stub.Requests[1]));
+    }
+
+    [Fact]
+    public async Task GivenTheQuantityTheSubscriptionAlreadyHas_WhenTheQuantityChanges_ThenPaddleIsStillAsked()
+    {
+        // Given: the documents except no quantity from step 4, and what Paddle answers the same items is Paddle's
+        using var stub = Subscribed(PaddleSettings.StarterMonthly, 3);
+        Changes(stub, PaddleSettings.StarterMonthly, 3);
+
+        // When
+        var result = await ChangeQuantityAsync(stub, 3);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Equal(new[] { $"GET {s_subscriptionPath}", $"PATCH {s_subscriptionPath}" }, Routes(stub));
+        Assert.Equal((PaddleSettings.StarterMonthly, 3), ItemSent(stub.Requests[1]));
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionOfSeveralItems_WhenTheQuantityChanges_ThenTheOneItemSentIsTheFirstsPrice()
+    {
+        // Given: the subscription's item is its first, as in its events (FR-WH-11) and in a plan change (FR-SU-02):
+        // the items are replaced with its price at the new quantity (FR-SU-04)
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK, PaddleStub.SubscriptionOf(
+            SubscriptionId, "active", PaddleEvents.SubscriptionItem(PaddleSettings.StarterMonthly, 4, null),
+            PaddleEvents.SubscriptionItem(PaddleSettings.Ebook, 1, null)));
+        Changes(stub, PaddleSettings.StarterMonthly, 9);
+
+        // When
+        var result = await ChangeQuantityAsync(stub, 9);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal((PaddleSettings.StarterMonthly, 9), ItemSent(stub.Requests[1]));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    public async Task GivenAQuantityBelowOne_WhenTheQuantityChanges_ThenItIsRejectedWithoutCallingPaddle(int quantity)
+    {
+        // Given (AF-01)
+        using var stub = Subscribed();
+
+        // When
+        var result = await ChangeQuantityAsync(stub, quantity);
+
+        // Then (FR-SU-03)
+        Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.QuantityInvalid),
+            (result.Outcome, result.ErrorCode));
+        Assert.False(result.Value);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Theory]
+    [InlineData("active", HttpStatusCode.BadRequest, "subscription_quantity_not_valid")]
+    [InlineData("canceled", HttpStatusCode.BadRequest, "subscription_update_when_canceled")]
+    [InlineData("active", HttpStatusCode.Conflict, "subscription_locked_renewal")]
+    [InlineData("past_due", HttpStatusCode.BadRequest, "subscription_update_when_past_due")]
+    [InlineData("active", HttpStatusCode.TooManyRequests, "too_many_requests")]
+    public async Task GivenPaddleRefusesTheChange_WhenTheQuantityChanges_ThenItIsRejectedWithPaddlesCode(
+        string subscriptionStatus, HttpStatusCode status, string code)
+    {
+        // Given (AF-02): a quantity outside the range the price allows, which only Paddle knows; and Paddle's other
+        // refusals of a change. Whether a subscription may be changed is Paddle's to say: no status is held against it
+        using var stub = Subscribed(status: subscriptionStatus);
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, status, PaddleStub.Error(code));
+
+        // When
+        var result = await ChangeQuantityAsync(stub);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+        Assert.False(result.Value);
+        Assert.Equal(new[] { $"GET {s_subscriptionPath}", $"PATCH {s_subscriptionPath}" }, Routes(stub));
+        Assert.Equal($"Paddle refused PATCH /subscriptions/{{id}} with {(int)status} {code}",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenARefusalWithoutAnErrorCode_WhenTheQuantityChanges_ThenItIsRejectedWithNoCode()
+    {
+        // Given: a 4xx that is not Paddle's JSON
+        using var stub = Subscribed();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.BadRequest, "Bad Request",
+            "text/plain");
+
+        // When
+        var result = await ChangeQuantityAsync(stub);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, null), (result.Outcome, result.ErrorCode));
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionPaddleDoesNotKnow_WhenTheQuantityChanges_ThenItIsRejectedWithPaddlesCode()
+    {
+        // Given (AF-03): the read finds no such subscription
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.NotFound,
+            PaddleStub.Error("not_found"));
+
+        // When
+        var result = await ChangeQuantityAsync(stub);
+
+        // Then: the read's refusal is the change's (FR-SU-05), and nothing is asked after it
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (result.Outcome, result.ErrorCode));
+        Assert.False(result.Value);
+        Assert.Equal($"GET {s_subscriptionPath}", Route(Assert.Single(stub.Requests)));
+        Assert.Equal("Paddle refused GET /subscriptions/{id} with 404 not_found",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, "authentication_malformed")]
+    [InlineData(HttpStatusCode.Forbidden, "forbidden")]
+    public async Task GivenPaddleRefusesTheApiKey_WhenTheQuantityChanges_ThenItIsRejectedWithPaddlesCode(
+        HttpStatusCode status, string code)
+    {
+        // Given (AF-04): the read is refused
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, status, PaddleStub.Error(code, "authentication"));
+
+        // When
+        var result = await ChangeQuantityAsync(stub);
+
+        // Then (FR-CL-02, FR-SU-05)
+        Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+        Assert.Single(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenTheReadFails_WhenTheQuantityChanges_ThenItIsUnavailableAndNothingIsChanged()
+    {
+        // Given (AF-04): a failure, a timeout and an unreachable Paddle, each on the read of a change of its own
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.ServiceUnavailable);
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Get, s_subscriptionPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Get, s_subscriptionPath);
+
+        // When
+        var failed = await ChangeQuantityAsync(failing);
+        var timedOut = await ChangeQuantityAsync(timingOut);
+        var unreached = await ChangeQuantityAsync(unreachable);
+
+        // Then (FR-CL-03 – FR-CL-05, FR-SU-05)
+        Assert.Equal((BillingOutcomes.Unavailable, null, false), (failed.Outcome, failed.ErrorCode, failed.Value));
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreached.Outcome);
+        Assert.Equal("Paddle failed GET /subscriptions/{id} with 503", Assert.Single(failing.Logs.Lines).Message);
+        Assert.Equal("Paddle timed out on GET /subscriptions/{id}", Assert.Single(timingOut.Logs.Lines).Message);
+        Assert.Equal("Paddle was unreachable on GET /subscriptions/{id}",
+            Assert.Single(unreachable.Logs.Lines).Message);
+        Assert.All(new[] { failing, timingOut, unreachable },
+            stub => Assert.Equal($"GET {s_subscriptionPath}", Route(Assert.Single(stub.Requests))));
+    }
+
+    [Theory]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\",\"status\":\"active\"}}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\",\"items\":[]}}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\",\"items\":[{\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\",\"items\":[{\"price\":{\"id\":\"\"},\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\",\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"}}]}}")]
+    public async Task GivenASubscriptionWithoutAnItemOfAPriceAndSeats_WhenTheQuantityChanges_ThenItIsUnavailable(
+        string answer)
+    {
+        // Given (AF-04): a 2xx the read cannot find the subscription's item in. The read is the one a plan change
+        // makes, so an item without its seats is as unreadable here, though only its price is sent again
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await ChangeQuantityAsync(stub);
+
+        // Then: never a change at a price that is a guess (FR-CL-06)
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal($"GET {s_subscriptionPath}", Route(Assert.Single(stub.Requests)));
+        Assert.Equal("Paddle answered GET /subscriptions/{id} with 200, but not what was asked",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenTheChangeFails_WhenTheQuantityChanges_ThenItIsUnavailableAndLoggedByPathTemplate()
+    {
+        // Given (AF-05): the subscription is read, and the request that changes it fails, times out or cannot be
+        // made
+        using var failing = Subscribed();
+        failing.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.BadGateway);
+        using var timingOut = Subscribed();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Patch, s_subscriptionPath);
+        using var unreachable = Subscribed();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Patch, s_subscriptionPath);
+
+        // When
+        var failed = await ChangeQuantityAsync(failing);
+        var timedOut = await ChangeQuantityAsync(timingOut);
+        var unreached = await ChangeQuantityAsync(unreachable);
+
+        // Then: whether Paddle changed it is not known; a repeat reads it and asks for the same quantity again
+        Assert.Equal((BillingOutcomes.Unavailable, null, false), (failed.Outcome, failed.ErrorCode, failed.Value));
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreached.Outcome);
+        Assert.Equal("Paddle failed PATCH /subscriptions/{id} with 502", Assert.Single(failing.Logs.Lines).Message);
+        Assert.Equal("Paddle timed out on PATCH /subscriptions/{id}", Assert.Single(timingOut.Logs.Lines).Message);
+        Assert.Equal("Paddle was unreachable on PATCH /subscriptions/{id}",
+            Assert.Single(unreachable.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    public async Task GivenAChangeAnsweredWithWhatIsNotJson_WhenTheQuantityChanges_ThenItIsUnavailable(string answer)
+    {
+        // Given: a 2xx that is not Paddle's answer
+        using var stub = Subscribed();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.OK, answer, "text/html");
+
+        // When
+        var result = await ChangeQuantityAsync(stub);
+
+        // Then (FR-CL-06)
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal("Paddle answered PATCH /subscriptions/{id} with 200, but not what was asked",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task GivenNoIdempotencyKey_WhenTheQuantityChanges_ThenItIsRejectedWithoutCallingPaddle(string? key)
+    {
+        // Given (AF-06)
+        using var stub = Subscribed();
+
+        // When
+        var result = await ChangeQuantityAsync(stub, key: key!);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyMissing),
+            (result.Outcome, result.ErrorCode));
+        Assert.False(result.Value);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAnIdempotencyKeyOf256Characters_WhenTheQuantityChanges_ThenItIsRejectedWithoutCallingPaddle()
+    {
+        // Given (AF-06): 255 characters pass, 256 do not
+        using var stub = Subscribed();
+        Changes(stub, PaddleSettings.StarterMonthly, 5);
+        var provider = stub.Provider();
+
+        // When
+        var tooLong = await provider.ChangeQuantityAsync(SubscriptionId, 5, new string('k', 256), Token);
+        var sentBefore = stub.Requests.Count;
+        var longest = await provider.ChangeQuantityAsync(SubscriptionId, 5, new string('k', 255), Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyTooLong),
+            (tooLong.Outcome, tooLong.ErrorCode));
+        Assert.Equal(0, sentBefore);
+        Assert.Equal((BillingOutcomes.Ok, true), (longest.Outcome, longest.Value));
+        Assert.Equal(2, stub.Requests.Count);
+    }
+
+    [Fact]
+    public async Task GivenAWrongKeyAndAQuantityBelowOne_WhenTheQuantityChanges_ThenTheKeyIsAnsweredFirst()
+    {
+        // Given (FR-CL-13): the key is checked before anything else
+        using var stub = PaddleStub.Start();
+
+        // When
+        var result = await stub.Provider().ChangeQuantityAsync("..", 0, "", Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyMissing),
+            (result.Outcome, result.ErrorCode));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task GivenAnIdThatNamesNoSubscription_WhenTheQuantityChanges_ThenItIsRejectedWithoutCallingPaddle(
+        string id)
+    {
+        // Given: an id that, as the last segment of the address, would name not one subscription but every
+        // subscription ("" and ".") or the API's root (".."): no request that changes something is sent there
+        using var stub = PaddleStub.Start();
+
+        // When
+        var result = await ChangeQuantityAsync(stub, id: id);
+
+        // Then: refused as no subscription's id, with no code, since none is Paddle's and the core has none for an id
+        Assert.Equal((BillingOutcomes.Rejected, null), (result.Outcome, result.ErrorCode));
+        Assert.False(result.Value);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAQuantityBelowOneAndAnIdOfNoSubscription_WhenItChanges_ThenTheQuantityIsAnsweredFirst()
+    {
+        // Given: the quantity is checked (step 2) before the subscription is read (step 3), and the id is checked just
+        // before that read
+        using var stub = PaddleStub.Start();
+
+        // When
+        var result = await ChangeQuantityAsync(stub, 0, "..");
+
+        // Then: the refusal with a code of the library's
+        Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.QuantityInvalid),
+            (result.Outcome, result.ErrorCode));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Theory]
+    [InlineData("...")]
+    [InlineData(".sub")]
+    [InlineData("%2E%2E")]
+    [InlineData(" ")]
+    public async Task GivenAnIdThatOnlyLooksLikeADotSegment_WhenTheQuantityChanges_ThenPaddleIsAsked(string id)
+    {
+        // Given: an id that stays one segment of the address is Paddle's to know or not
+        var path = PaddleStub.SubscriptionPath(id);
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, path, HttpStatusCode.NotFound, PaddleStub.Error("not_found"));
+
+        // When
+        var result = await ChangeQuantityAsync(stub, id: id);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (result.Outcome, result.ErrorCode));
+        Assert.Equal($"GET {path}", Route(Assert.Single(stub.Requests)));
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenTheQuantityChanges_ThenTheyAreEscapedInBothRequests()
+    {
+        // Given: an id names one subscription, whatever it holds
+        const string id = "sub fake/0001?status=active#x";
+        const string escaped = "/subscriptions/sub%20fake%2F0001%3Fstatus%3Dactive%23x";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, escaped, HttpStatusCode.OK,
+            PaddleStub.Subscription(id, PaddleSettings.StarterMonthly, 3));
+        stub.Handler.Answer(HttpMethod.Patch, escaped, HttpStatusCode.OK,
+            PaddleStub.Subscription(id, PaddleSettings.StarterMonthly, 5));
+
+        // When
+        var result = await ChangeQuantityAsync(stub, id: id);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Equal(new[] { $"GET {escaped}", $"PATCH {escaped}" }, Routes(stub));
+        Assert.All(stub.Requests, request => Assert.Equal("", request.Query));
+    }
+
+    [Fact]
+    public async Task GivenTheSameKeyAfterATimeout_WhenTheQuantityChangesAgain_ThenTheSameQuantityIsAskedAgain()
+    {
+        // Given (BR-26): Paddle takes no idempotency key; the first change reached Paddle and its answer was lost,
+        // so the repeat reads the subscription already at the new quantity
+        using var stub = Subscribed(PaddleSettings.StarterMonthly, 3);
+        stub.Handler.AnswerTimeout(HttpMethod.Patch, s_subscriptionPath);
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.StarterMonthly, 5));
+        Changes(stub, PaddleSettings.StarterMonthly, 5);
+        var provider = stub.Provider();
+
+        // When
+        var first = await provider.ChangeQuantityAsync(SubscriptionId, 5, QuantityKey, Token);
+        var second = await provider.ChangeQuantityAsync(SubscriptionId, 5, QuantityKey, Token);
+
+        // Then: the quantity asked is the one to end at, never a number of seats to add, so the repeat asks for the
+        // items the subscription already has, which changes nothing again
+        Assert.Equal(BillingOutcomes.Unavailable, first.Outcome);
+        Assert.Equal((BillingOutcomes.Ok, true), (second.Outcome, second.Value));
+        Assert.Equal(
+            new[]
+            {
+                $"GET {s_subscriptionPath}", $"PATCH {s_subscriptionPath}", $"GET {s_subscriptionPath}",
+                $"PATCH {s_subscriptionPath}"
+            }, Routes(stub));
+        Assert.Equal(stub.Requests[1].Body, stub.Requests[3].Body);
+    }
+
+    [Fact]
+    public async Task GivenNoSubscriptionId_WhenTheQuantityChanges_ThenTheArgumentIsRefused()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+
+        // Then: a programming error, not an answer of Paddle's
+        await Assert.ThrowsAsync<ArgumentNullException>(() =>
+            stub.Provider().ChangeQuantityAsync(null!, 5, QuantityKey, Token));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenTheCallersTokenIsCanceled_WhenTheQuantityChanges_ThenTheCancellationIsTheCallers()
+    {
+        // Given: the one way a call throws
+        using var stub = Subscribed();
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Then
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            stub.Provider().ChangeQuantityAsync(SubscriptionId, 5, QuantityKey, canceled.Token));
+    }
+
+    [Fact]
+    public async Task GivenAnOkAnswerTheKitQueuesForAQuantityChange_WhenAnyQuantityChanges_ThenTheStubAnswersBoth()
+    {
+        // Given: the stub as the conformance kit programs it: the next quantity change is accepted, whatever
+        // subscription it names
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.ChangeQuantity, StubAnswer.Ok());
+
+        // When
+        var result = await provider.ChangeQuantityAsync("sub_fake_kit_0001", 2, QuantityKey, Token);
+
+        // Then: the read reports a subscription of the stub's own, and the stub lets its items be replaced
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Equal(new[] { "GET /subscriptions/sub_fake_kit_0001", "PATCH /subscriptions/sub_fake_kit_0001" },
+            Routes(stub));
+        Assert.Equal((PaddleStub.SubscriptionPriceId, 2), ItemSent(stub.Requests[1]));
+
+        // And: both requests are calls of the quantity change, neither with a key, and the answer is used up
+        Assert.Equal(2, stub.Calls.Count);
+        Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.ChangeQuantity), call));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+
+        var again = await provider.ChangeQuantityAsync("sub_fake_kit_0001", 2, QuantityKey, Token);
+
+        Assert.Equal(BillingOutcomes.Unavailable, again.Outcome);
+        Assert.Single(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenTwoOkAnswersTheKitQueues_WhenTwoQuantitiesChange_ThenEachChangeUsesOneUp()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.ChangeQuantity, StubAnswer.Ok());
+        stub.Answer(ProviderOperations.ChangeQuantity, StubAnswer.Ok());
+
+        // When
+        var first = await provider.ChangeQuantityAsync("sub_fake_kit_0001", 2, QuantityKey, Token);
+        var second = await provider.ChangeQuantityAsync("sub_fake_kit_0002", 7, "quantity-key-2", Token);
+
+        // Then: the answer serves the read and is used up by the request that changes
+        Assert.Equal((BillingOutcomes.Ok, BillingOutcomes.Ok), (first.Outcome, second.Outcome));
+        Assert.Equal(
+            new[]
+            {
+                "GET /subscriptions/sub_fake_kit_0001", "PATCH /subscriptions/sub_fake_kit_0001",
+                "GET /subscriptions/sub_fake_kit_0002", "PATCH /subscriptions/sub_fake_kit_0002"
+            }, Routes(stub));
+        Assert.Equal(Enumerable.Repeat(ProviderOperations.ChangeQuantity, 4),
+            stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenEachFailureTheKitQueues_WhenAQuantityChanges_ThenItsFirstRequestFailsInPaddlesForm()
+    {
+        // Given: the kit's neutral answers, each used up by the read a quantity change starts with
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        StubAnswer[] answers =
+        [
+            StubAnswer.ClientError("kit_refused"), StubAnswer.ServerError(), StubAnswer.Timeout(),
+            StubAnswer.NetworkFailure(), StubAnswer.NotWhatWasAsked()
+        ];
+        var results = new List<BillingResult<bool>>();
+
+        // When
+        foreach (var answer in answers)
+        {
+            stub.Answer(ProviderOperations.ChangeQuantity, answer);
+            results.Add(await provider.ChangeQuantityAsync($"sub_fake_kit_{results.Count:D4}", 2, QuantityKey,
+                Token));
+        }
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused"), (results[0].Outcome, results[0].ErrorCode));
+        Assert.All(results.Skip(1), result => Assert.Equal(BillingOutcomes.Unavailable, result.Outcome));
+        Assert.Equal(Enumerable.Repeat(ProviderOperations.ChangeQuantity, 5),
+            stub.Calls.Select(call => call.Operation));
+        Assert.All(stub.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnswersQueuedInTurnForAQuantityChangeAndAPlanChange_WhenEachIsCalled_ThenEachGetsItsOwn()
+    {
+        // Given: a quantity change and a plan change make the same two requests, so the stub tells them apart by the
+        // answer that waits, which the kit queues just before it calls
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+
+        // When
+        stub.Answer(ProviderOperations.ChangeQuantity, StubAnswer.Ok());
+        var seats = await provider.ChangeQuantityAsync("sub_fake_kit_0001", 2, QuantityKey, Token);
+        stub.Answer(ProviderOperations.ChangePlan, StubAnswer.ClientError("kit_refused_plan"));
+        var plan = await provider.ChangePlanAsync("sub_fake_kit_0001", "growth", BillingCycles.Yearly, PlanKey,
+            Token);
+        stub.Answer(ProviderOperations.ChangeQuantity, StubAnswer.ClientError("kit_refused_quantity"));
+        var refused = await provider.ChangeQuantityAsync("sub_fake_kit_0001", 2, QuantityKey, Token);
+        stub.Answer(ProviderOperations.ChangePlan, StubAnswer.Ok());
+        var moved = await provider.ChangePlanAsync("sub_fake_kit_0001", "growth", BillingCycles.Yearly, PlanKey,
+            Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, true), (seats.Outcome, seats.Value));
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused_plan"), (plan.Outcome, plan.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused_quantity"), (refused.Outcome, refused.ErrorCode));
+        Assert.Equal((BillingOutcomes.Ok, true), (moved.Outcome, moved.Value));
+        Assert.Equal(
+            new[]
+            {
+                ProviderOperations.ChangeQuantity, ProviderOperations.ChangeQuantity, ProviderOperations.ChangePlan,
+                ProviderOperations.ChangeQuantity, ProviderOperations.ChangePlan, ProviderOperations.ChangePlan
+            }, stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnswersQueuedForAQuantityChangeAndACheckoutsCancel_WhenEachIsCalled_ThenEachGetsItsOwn()
+    {
+        // Given: a subscription's requests and a transaction's are told apart by their paths
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.ChangeQuantity, StubAnswer.ClientError("kit_refused_change"));
+        stub.Answer(ProviderOperations.CancelCheckout, StubAnswer.Status("paid"));
+
+        // When
+        var canceled = await provider.CancelCheckoutAsync("txn_fake_kit_0001", CancelKey, Token);
+        var changed = await provider.ChangeQuantityAsync("sub_fake_kit_0001", 2, QuantityKey, Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, CheckoutCancellationStates.AlreadyPaid),
+            (canceled.Outcome, canceled.Value!.State));
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused_change"), (changed.Outcome, changed.ErrorCode));
+        Assert.Equal(new[] { ProviderOperations.CancelCheckout, ProviderOperations.ChangeQuantity },
+            stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenNoAnswerQueued_WhenAQuantityChangesOverTheHandlersOwnAnswers_ThenItsCallsAreAPlanChanges()
+    {
+        // Given: a test that programs Paddle's answers itself, as the package's own tests do
+        using var stub = Subscribed();
+        Changes(stub, PaddleSettings.StarterMonthly, 5);
+
+        // When
+        var result = await ChangeQuantityAsync(stub);
+
+        // Then: with no answer of the kit's waiting, nothing tells the two requests from a plan change's, and they
+        // are recorded as one's; the kit always queues an answer before a call it then looks for
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Equal(new[] { ProviderOperations.ChangePlan, ProviderOperations.ChangePlan },
+            stub.Calls.Select(call => call.Operation));
+    }
+
+    [Theory]
     [InlineData(ProviderOperations.CancelSubscription, "UC-07")]
     [InlineData(ProviderOperations.GetSubscriptionState, "UC-08")]
     [InlineData(ProviderOperations.CreatePortalSession, "UC-09")]

@@ -36,11 +36,12 @@ namespace ArturRios.Billing.Paddle.Tests.Support;
 ///         kit gives is reported nowhere: Paddle's transactions have none.
 ///     </para>
 ///     <para>
-///         An Ok answer queued for a plan change accepts it: the stub reports, to the read the change starts with, a
-///         subscription of its own (one item, of <see cref="SubscriptionPriceId" />, for
+///         An Ok answer queued for a plan change, or for a quantity change, accepts it: the stub reports, to the read
+///         the change starts with, a subscription of its own (one item, of <see cref="SubscriptionPriceId" />, for
 ///         <see cref="SubscriptionQuantity" /> seats), since the kit names none, and accepts the request that
-///         replaces its items, answering the subscription with the item sent. A read of a subscription and a request
-///         that replaces its items are recorded as a plan change's.
+///         replaces its items, answering the subscription with the item sent. The two changes make the same two
+///         requests: while a quantity change's answer waits, a read of a subscription and a request that replaces
+///         its items are that quantity change's; with none waiting, they are recorded as a plan change's.
 ///     </para>
 /// </remarks>
 public sealed class PaddleStub : IBillingProviderStub, IDisposable
@@ -149,7 +150,8 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         ArgumentNullException.ThrowIfNull(answer);
 
         if (operation is not (ProviderOperations.CreateCheckout or ProviderOperations.GetCheckoutState
-            or ProviderOperations.CancelCheckout or ProviderOperations.ChangePlan))
+            or ProviderOperations.CancelCheckout or ProviderOperations.ChangePlan
+            or ProviderOperations.ChangeQuantity))
         {
             throw new NotSupportedException(
                 $"{UseCaseOf(operation)} adds the stub's route for {operation}; the stub has none yet.");
@@ -404,8 +406,9 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     // of starting a checkout (FR-CK-21). A change of one transaction, whatever its id, is a cancel of a checkout. A
     // read of one is the read a cancel starts with while the kit's answer for a cancel waits, which the kit queues
     // just before it cancels; otherwise it is a read of a checkout's state. A read of one subscription and the
-    // request that replaces its items are a plan change's, the one operation that makes them yet: the use cases
-    // that make the same requests (UC-06 both, UC-08 the read) tell them apart the same way, by the answer that waits.
+    // request that replaces its items are made by a plan change and by a quantity change alike: they are the
+    // quantity change's while the kit's answer for one waits, and a plan change's otherwise. UC-08, whose read of a
+    // subscription is the same request, tells it apart the same way, by the answer that waits.
     private ProviderOperations? OperationOf(HttpMethod method, string path) => (method.Method, path) switch
     {
         ("POST", TransactionsPath) => ProviderOperations.CreateCheckout,
@@ -414,7 +417,9 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         ("GET", _) when TransactionIdIn(path) is not null => Waits(ProviderOperations.CancelCheckout)
             ? ProviderOperations.CancelCheckout
             : ProviderOperations.GetCheckoutState,
-        ("GET" or "PATCH", _) when SubscriptionIdIn(path) is not null => ProviderOperations.ChangePlan,
+        ("GET" or "PATCH", _) when SubscriptionIdIn(path) is not null => Waits(ProviderOperations.ChangeQuantity)
+            ? ProviderOperations.ChangeQuantity
+            : ProviderOperations.ChangePlan,
         _ => null
     };
 
@@ -458,7 +463,8 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     // the operation makes; Ok answers every one of them, and is used up by the request that ends the operation: the
     // transaction's creation for a checkout, which may look for its customer first; the one read for a state; for a
     // cancel, the request that cancels, or the read before it when that read reports a transaction Paddle does not
-    // cancel, which no request follows; and, for a plan change, the request that replaces the items, after the read.
+    // cancel, which no request follows; and, for a plan change or a quantity change, the request that replaces the
+    // items, after the read.
     private void Serve(ProviderOperations operation, Queue<StubAnswer> queue, HttpMethod method, string path,
         string? emailAsked, JsonElement sent)
     {
@@ -467,7 +473,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         {
             ProviderOperations.CreateCheckout => path == TransactionsPath,
             ProviderOperations.CancelCheckout => method == HttpMethod.Patch || !Cancelable(StatusOf(answer)),
-            ProviderOperations.ChangePlan => method == HttpMethod.Patch,
+            ProviderOperations.ChangePlan or ProviderOperations.ChangeQuantity => method == HttpMethod.Patch,
             _ => true
         };
 
@@ -494,7 +500,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
                 Handler.Answer(method, path, HttpStatusCode.OK, Data(null));
                 break;
             default:
-                if (operation == ProviderOperations.ChangePlan)
+                if (operation is ProviderOperations.ChangePlan or ProviderOperations.ChangeQuantity)
                 {
                     Subscribe(method, path, answer.RawStatus ?? "active", sent);
                 }
@@ -607,7 +613,6 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     private static string UseCaseOf(ProviderOperations operation) => operation switch
     {
-        ProviderOperations.ChangeQuantity => "UC-06",
         ProviderOperations.CancelSubscription => "UC-07",
         ProviderOperations.GetSubscriptionState => "UC-08",
         ProviderOperations.CreatePortalSession => "UC-09",
