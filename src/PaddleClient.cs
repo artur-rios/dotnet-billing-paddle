@@ -1,15 +1,254 @@
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+
 namespace ArturRios.Billing.Paddle;
+
+/// <summary>A checkout as Paddle takes it: one price, a quantity, and what the transaction carries.</summary>
+/// <param name="PriceId">Paddle's id of the price sold.</param>
+/// <param name="Quantity">How many seats or units.</param>
+/// <param name="CustomData">The transaction's <c>custom_data</c>: the reference and its proof.</param>
+/// <param name="CheckoutUrl">The app's checkout page, sent as <c>checkout.url</c>.</param>
+/// <param name="CustomerId">Paddle's id of the customer, when known.</param>
+/// <param name="DiscountId">Paddle's id of the discount to apply, when there is one.</param>
+internal sealed record PaddleCheckout(
+    string PriceId,
+    int Quantity,
+    IReadOnlyDictionary<string, string> CustomData,
+    string CheckoutUrl,
+    string? CustomerId = null,
+    string? DiscountId = null);
+
+/// <summary>What a search for a customer by email found.</summary>
+/// <param name="CustomerId">Paddle's id of the customer with that email; null when Paddle has none.</param>
+internal sealed record PaddleCustomerMatch(string? CustomerId);
 
 /// <summary>
 ///     Paddle's REST API: the calls billing makes, through the <see cref="HttpClient" /> the registration configures
 ///     with the environment's address, the timeout and the API key as a bearer token. Each use case adds its calls.
 /// </summary>
+/// <remarks>
+///     <para>
+///         A 2xx with what the call asked for is Ok; a 4xx is Rejected with Paddle's <c>error.code</c>, when the body
+///         gives one; a 5xx, a timeout, a network failure and a 2xx the call cannot read are Unavailable (FR-CL-01 –
+///         FR-CL-06). A call never throws for what Paddle or the network does: only the caller's own cancellation ends
+///         it with <see cref="OperationCanceledException" /> (FR-CL-07). No call is retried, and none carries an
+///         idempotency key, since Paddle's API takes none (FR-CL-13).
+///     </para>
+///     <para>
+///         A call that is not Ok is logged as a warning with its method, its path template, the HTTP status and
+///         Paddle's error code only: never the key, a secret, a body, a reference, an email or a path with its ids
+///         (FR-CL-09, FR-CL-10).
+///     </para>
+/// </remarks>
 /// <param name="http">The registration's client.</param>
-internal sealed class PaddleClient(HttpClient http)
+/// <param name="logger">Where a refused, failed or unreadable call is logged.</param>
+internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger)
 {
     /// <summary>How long a call may take.</summary>
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
+    private const string TransactionsPath = "transactions";
+
+    private const string CustomersPath = "customers";
+
     /// <summary>The address the calls go to.</summary>
     public Uri? BaseAddress => http.BaseAddress;
+
+    /// <summary>
+    ///     Creates the transaction of a checkout (<c>POST /transactions</c>): one item, the custom data, the app's
+    ///     checkout page, and the customer and the discount when given (FR-CK-06 – FR-CK-10).
+    /// </summary>
+    /// <param name="checkout">What the transaction sells and carries.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with a session in the embedded style, carrying the transaction's id and the <c>checkout.url</c> Paddle
+    ///     returned (FR-CK-11); Unavailable when the answer lacks either.
+    /// </returns>
+    public Task<BillingResult<CheckoutSession>> CreateCheckoutAsync(PaddleCheckout checkout,
+        CancellationToken cancellationToken)
+    {
+        var body = new Dictionary<string, object?>
+        {
+            ["items"] = new[]
+            {
+                new Dictionary<string, object> { ["price_id"] = checkout.PriceId, ["quantity"] = checkout.Quantity }
+            },
+            ["custom_data"] = checkout.CustomData,
+            ["checkout"] = new Dictionary<string, string> { ["url"] = checkout.CheckoutUrl }
+        };
+
+        if (checkout.CustomerId is not null)
+        {
+            body["customer_id"] = checkout.CustomerId;
+        }
+
+        if (checkout.DiscountId is not null)
+        {
+            body["discount_id"] = checkout.DiscountId;
+        }
+
+        return SendAsync(HttpMethod.Post, TransactionsPath, TransactionsPath, body, ReadSession, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Looks for the customer with exactly an email, among the active and the archived ones
+    ///     (<c>GET /customers</c> with <c>email</c> and <c>status</c>, FR-CK-21).
+    /// </summary>
+    /// <param name="email">The customer's email.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>Ok with the customer's id, or with none when Paddle lists no customer with that email.</returns>
+    public Task<BillingResult<PaddleCustomerMatch>> FindCustomerAsync(string email,
+        CancellationToken cancellationToken) =>
+        SendAsync(HttpMethod.Get, $"{CustomersPath}?email={Uri.EscapeDataString(email)}&status=active,archived",
+            CustomersPath, null, root => ReadMatch(root, email), cancellationToken);
+
+    /// <summary>Creates a customer with an email (<c>POST /customers</c>, FR-CK-21).</summary>
+    /// <param name="email">The customer's email.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with the new customer's id; Rejected with <c>customer_already_exists</c> when Paddle has a customer with
+    ///     that email.
+    /// </returns>
+    public Task<BillingResult<string>> CreateCustomerAsync(string email, CancellationToken cancellationToken) =>
+        SendAsync(HttpMethod.Post, CustomersPath, CustomersPath, new Dictionary<string, object?> { ["email"] = email },
+            root => Text(root, "data", "id") is { Length: > 0 } id ? id : null, cancellationToken);
+
+    // A web address only: on Linux a path such as /checkout parses as an absolute file address.
+    private static CheckoutSession? ReadSession(JsonElement root) =>
+        Text(root, "data", "id") is { Length: > 0 } id &&
+        Uri.TryCreate(Text(root, "data", "checkout", "url"), UriKind.Absolute, out var url) &&
+        (url.Scheme == Uri.UriSchemeHttps || url.Scheme == Uri.UriSchemeHttp)
+            ? CheckoutSession.Embedded(id, url)
+            : null;
+
+    // The first customer listed with the email asked and an id. Paddle's filter is exact, and the email is compared
+    // again here: a customer with another email is never taken for the one asked.
+    private static PaddleCustomerMatch? ReadMatch(JsonElement root, string email)
+    {
+        if (Member(root, "data") is not { ValueKind: JsonValueKind.Array } listed)
+        {
+            return null;
+        }
+
+        foreach (var customer in listed.EnumerateArray())
+        {
+            if (Text(customer, "id") is { Length: > 0 } id &&
+                string.Equals(Text(customer, "email"), email, StringComparison.OrdinalIgnoreCase))
+            {
+                return new PaddleCustomerMatch(id);
+            }
+        }
+
+        return new PaddleCustomerMatch(null);
+    }
+
+    private static JsonElement? Member(JsonElement element, params string[] path)
+    {
+        foreach (var name in path)
+        {
+            if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(name, out element))
+            {
+                return null;
+            }
+        }
+
+        return element;
+    }
+
+    private static string? Text(JsonElement element, params string[] path) =>
+        Member(element, path) is { ValueKind: JsonValueKind.String } text ? text.GetString() : null;
+
+    /// <summary>Sends one call and turns Paddle's answer into the contract's result.</summary>
+    /// <param name="method">The HTTP method.</param>
+    /// <param name="path">The path as sent, with its ids and its query.</param>
+    /// <param name="template">
+    ///     The path as logged: with <c>{id}</c> in place of each id and without its query, since a customer's or a
+    ///     subscription's id, and an email, identify a paying person.
+    /// </param>
+    /// <param name="body">The JSON body, if any.</param>
+    /// <param name="read">
+    ///     Reads what the call asked for from a 2xx answer; null when the answer does not hold it.
+    /// </param>
+    /// <param name="cancellationToken">The caller's token: cancelling it is the only way this throws.</param>
+    /// <typeparam name="T">What the call asks for.</typeparam>
+    private async Task<BillingResult<T>> SendAsync<T>(HttpMethod method, string path, string template, object? body,
+        Func<JsonElement, T?> read, CancellationToken cancellationToken) where T : class
+    {
+        using var request = new HttpRequestMessage(method, path);
+
+        if (body is not null)
+        {
+            request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        }
+
+        try
+        {
+            using var response = await http.SendAsync(request, cancellationToken);
+            var status = (int)response.StatusCode;
+            var text = await response.Content.ReadAsStringAsync(cancellationToken);
+
+            if (response.IsSuccessStatusCode)
+            {
+                if (Parsed(text, read) is { } value)
+                {
+                    return BillingResult<T>.Ok(value);
+                }
+
+                logger.LogWarning("Paddle answered {Method} /{Path} with {Status}, but not what was asked", method,
+                    template, status);
+
+                return BillingResult<T>.Unavailable();
+            }
+
+            if (status is >= 400 and < 500)
+            {
+                var code = Parsed(text, root => Text(root, "error", "code"));
+
+                if (code is null)
+                {
+                    logger.LogWarning("Paddle refused {Method} /{Path} with {Status} and no error code", method,
+                        template, status);
+                }
+                else
+                {
+                    logger.LogWarning("Paddle refused {Method} /{Path} with {Status} {ErrorCode}", method, template,
+                        status, code);
+                }
+
+                return BillingResult<T>.Rejected(code);
+            }
+
+            logger.LogWarning("Paddle failed {Method} /{Path} with {Status}", method, template, status);
+
+            return BillingResult<T>.Unavailable();
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning("Paddle timed out on {Method} /{Path}", method, template);
+
+            return BillingResult<T>.Unavailable();
+        }
+        catch (HttpRequestException)
+        {
+            // Never the exception: its message could carry the address, and the address an id or an email.
+            logger.LogWarning("Paddle was unreachable on {Method} /{Path}", method, template);
+
+            return BillingResult<T>.Unavailable();
+        }
+    }
+
+    private static T? Parsed<T>(string text, Func<JsonElement, T?> read) where T : class
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+
+            return read(document.RootElement);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 }

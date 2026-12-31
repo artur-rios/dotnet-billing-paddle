@@ -1,0 +1,444 @@
+using System.Net;
+using System.Text.Json;
+using ArturRios.Billing.Paddle.Tests.Support;
+
+namespace ArturRios.Billing.Paddle.Tests;
+
+/// <summary>
+///     Paddle's client: what each call sends, and how Paddle's answer becomes the contract's result (FR-CL-01 –
+///     FR-CL-07, FR-CL-12, FR-CL-13). A 2xx with what was asked is Ok; a 4xx is Rejected with Paddle's error code; a
+///     5xx, a timeout, a network failure and a 2xx the call cannot read are Unavailable. Only the caller's own
+///     cancellation throws.
+/// </summary>
+[Trait("Category", "Unit")]
+public sealed class PaddleClientTests
+{
+    private const string TransactionId = "txn_fake_0001";
+    private const string CustomerId = "ctm_fake_0001";
+    private const string Email = "ada@example.com";
+
+    private static readonly PaddleCheckout s_checkout = new(PaddleSettings.StarterMonthly, 3,
+        new Dictionary<string, string> { ["billing_reference"] = "order-1", ["billing_reference_proof"] = "proof-1" },
+        PaddleSettings.CheckoutUrl);
+
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    private static JsonElement Body(PaddleStub stub) =>
+        JsonDocument.Parse(Assert.Single(stub.Requests).Body!).RootElement;
+
+    private static bool Has(JsonElement body, string name) => body.TryGetProperty(name, out _);
+
+    [Fact]
+    public async Task GivenACheckout_WhenItIsCreated_ThenATransactionIsPostedAndItsSessionIsAnswered()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, HttpStatusCode.Created,
+            PaddleStub.Transaction(TransactionId));
+
+        // When
+        var result = await stub.Client().CreateCheckoutAsync(s_checkout, Token);
+
+        // Then: Ok, in the embedded style, with the transaction's id and the address Paddle returned (FR-CL-01)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal((TransactionId, CheckoutStyles.Embedded, null, null),
+            (result.Value!.Id, result.Value.Style, result.Value.ClientSecret, result.Value.ExpiresAt));
+        Assert.Equal(new Uri($"{PaddleSettings.CheckoutUrl}?_ptxn={TransactionId}"), result.Value.Url);
+
+        // And: one POST /transactions with one item, the custom data and the checkout page, and nothing else
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Post, PaddleStub.TransactionsPath, ""), (request.Method, request.Path, request.Query));
+        Assert.StartsWith("application/json", request.Headers["Content-Type"]);
+
+        var body = Body(stub);
+        var item = Assert.Single(body.GetProperty("items").EnumerateArray());
+        Assert.Equal(PaddleSettings.StarterMonthly, item.GetProperty("price_id").GetString());
+        Assert.Equal(3, item.GetProperty("quantity").GetInt32());
+        Assert.Equal("order-1", body.GetProperty("custom_data").GetProperty("billing_reference").GetString());
+        Assert.Equal("proof-1", body.GetProperty("custom_data").GetProperty("billing_reference_proof").GetString());
+        Assert.Equal(PaddleSettings.CheckoutUrl, body.GetProperty("checkout").GetProperty("url").GetString());
+        Assert.False(Has(body, "customer_id"));
+        Assert.False(Has(body, "discount_id"));
+    }
+
+    [Fact]
+    public async Task GivenACustomerAndADiscount_WhenTheCheckoutIsCreated_ThenTheTransactionNamesThem()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, HttpStatusCode.Created,
+            PaddleStub.Transaction(TransactionId, "ready", CustomerId));
+
+        // When
+        var result = await stub.Client().CreateCheckoutAsync(
+            s_checkout with { CustomerId = CustomerId, DiscountId = PaddleSettings.LaunchDiscount }, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        var body = Body(stub);
+        Assert.Equal(CustomerId, body.GetProperty("customer_id").GetString());
+        Assert.Equal(PaddleSettings.LaunchDiscount, body.GetProperty("discount_id").GetString());
+    }
+
+    [Fact]
+    public async Task GivenAnyCall_WhenItIsSent_ThenItCarriesTheKeyOnceAndNoIdempotencyKey()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, HttpStatusCode.Created,
+            PaddleStub.Transaction(TransactionId));
+
+        // When
+        await stub.Client().CreateCheckoutAsync(s_checkout, Token);
+
+        // Then: the registration's bearer key, not added again, and no key of Paddle's own (FR-CL-12, FR-CL-13)
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal($"Bearer {PaddleSettings.ApiKey}", request.Headers["Authorization"]);
+        Assert.DoesNotContain(request.Headers.Keys,
+            name => name.Contains("idempotency", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, "discount_expired")]
+    [InlineData(HttpStatusCode.Forbidden, "forbidden")]
+    [InlineData(HttpStatusCode.NotFound, "not_found")]
+    [InlineData(HttpStatusCode.Conflict, "transaction_default_checkout_url_not_set")]
+    [InlineData(HttpStatusCode.TooManyRequests, "too_many_requests")]
+    public async Task GivenA4xxWithAnErrorCode_WhenTheCheckoutIsCreated_ThenItIsRejectedWithPaddlesCode(
+        HttpStatusCode status, string code)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, status, PaddleStub.Error(code));
+
+        // When
+        var result = await stub.Client().CreateCheckoutAsync(s_checkout, Token);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+        Assert.Null(result.Value);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("Bad Request")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"error\":\"refused\"}")]
+    [InlineData("{\"error\":{\"type\":\"request_error\"}}")]
+    [InlineData("{\"error\":{\"code\":400}}")]
+    public async Task GivenA4xxWithoutAnErrorCode_WhenTheCheckoutIsCreated_ThenItIsRejectedWithNoCode(string answer)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, HttpStatusCode.BadRequest, answer);
+
+        // When
+        var result = await stub.Client().CreateCheckoutAsync(s_checkout, Token);
+
+        // Then (FR-CL-02: the code when the body gives one)
+        Assert.Equal(BillingOutcomes.Rejected, result.Outcome);
+        Assert.Null(result.ErrorCode);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.NotModified)]
+    public async Task GivenA5xxOrAnAnswerThatIsNeitherSuccessNorRefusal_WhenTheCheckoutIsCreated_ThenItIsUnavailable(
+        HttpStatusCode status)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, status,
+            PaddleStub.Error("internal_error", "api_error"));
+
+        // When
+        var result = await stub.Client().CreateCheckoutAsync(s_checkout, Token);
+
+        // Then (FR-CL-03)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Null(result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task GivenACallThatTimesOut_WhenTheCheckoutIsCreated_ThenItIsUnavailable()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.AnswerTimeout(HttpMethod.Post, PaddleStub.TransactionsPath);
+
+        // When
+        var result = await stub.Client().CreateCheckoutAsync(s_checkout, Token);
+
+        // Then (FR-CL-04)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenANetworkFailure_WhenTheCheckoutIsCreated_ThenItIsUnavailable()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Post, PaddleStub.TransactionsPath);
+
+        // When
+        var result = await stub.Client().CreateCheckoutAsync(s_checkout, Token);
+
+        // Then (FR-CL-05)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":[]}")]
+    [InlineData("{\"data\":{\"checkout\":{\"url\":\"https://checkout.example.com/checkout?_ptxn=txn_fake_0001\"}}}")]
+    [InlineData("{\"data\":{\"id\":\"\",\"checkout\":{\"url\":\"https://checkout.example.com/checkout\"}}}")]
+    [InlineData("{\"data\":{\"id\":17,\"checkout\":{\"url\":\"https://checkout.example.com/checkout\"}}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\"}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"checkout\":null}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"checkout\":{\"url\":null}}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"checkout\":{\"url\":\"/checkout?_ptxn=txn_fake_0001\"}}}")]
+    public async Task GivenA2xxTheCallCannotRead_WhenTheCheckoutIsCreated_ThenItIsUnavailable(string answer)
+    {
+        // Given: no JSON, or a transaction without an id or without the address of its checkout
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, HttpStatusCode.Created, answer);
+
+        // When
+        var result = await stub.Client().CreateCheckoutAsync(s_checkout, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenTheCallersTokenIsCanceled_WhenACallIsMade_ThenTheCancellationIsTheCallers()
+    {
+        // Given: the one way a call throws
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, HttpStatusCode.Created,
+            PaddleStub.Transaction(TransactionId));
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Then
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            stub.Client().CreateCheckoutAsync(s_checkout, canceled.Token));
+    }
+
+    [Fact]
+    public async Task GivenAnEmailPaddleHasACustomerFor_WhenTheCustomerIsLookedFor_ThenItsIdIsAnswered()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK,
+            PaddleStub.Customers((CustomerId, Email)));
+
+        // When
+        var result = await stub.Client().FindCustomerAsync(Email, Token);
+
+        // Then: the customer with exactly that email, active or archived (FR-CK-21)
+        Assert.Equal((BillingOutcomes.Ok, CustomerId), (result.Outcome, result.Value!.CustomerId));
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Get, PaddleStub.CustomersPath), (request.Method, request.Path));
+        Assert.Equal("?email=ada%40example.com&status=active,archived", request.Query);
+        Assert.Null(request.Body);
+    }
+
+    [Fact]
+    public async Task GivenAnEmailWithCharactersOfAQuery_WhenTheCustomerIsLookedFor_ThenTheEmailIsEscaped()
+    {
+        // Given: a plus sign would read as a space, and an ampersand as another parameter
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK, PaddleStub.Customers());
+
+        // When
+        await stub.Client().FindCustomerAsync("ada+billing&co@example.com", Token);
+
+        // Then
+        Assert.Equal("?email=ada%2Bbilling%26co%40example.com&status=active,archived",
+            Assert.Single(stub.Requests).Query);
+    }
+
+    [Fact]
+    public async Task GivenAnEmailPaddleHasNoCustomerFor_WhenTheCustomerIsLookedFor_ThenNoneIsAnswered()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK, PaddleStub.Customers());
+
+        // When
+        var result = await stub.Client().FindCustomerAsync(Email, Token);
+
+        // Then: Ok, with no customer
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Null(result.Value!.CustomerId);
+    }
+
+    [Fact]
+    public async Task GivenTheEmailInAnotherCase_WhenTheCustomerIsLookedFor_ThenItIsTheSameCustomer()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK,
+            PaddleStub.Customers((CustomerId, "Ada@Example.com")));
+
+        // When
+        var result = await stub.Client().FindCustomerAsync(Email, Token);
+
+        // Then
+        Assert.Equal(CustomerId, result.Value!.CustomerId);
+    }
+
+    [Theory]
+    [InlineData("{\"data\":[{\"id\":\"ctm_fake_0002\",\"email\":\"grace@example.com\"}]}")]
+    [InlineData("{\"data\":[{\"id\":\"ctm_fake_0002\"}]}")]
+    [InlineData("{\"data\":[{\"id\":\"\",\"email\":\"ada@example.com\"}]}")]
+    [InlineData("{\"data\":[{\"email\":\"ada@example.com\"}]}")]
+    [InlineData("{\"data\":[\"ctm_fake_0002\"]}")]
+    public async Task GivenCustomersThatAreNotTheOneAsked_WhenTheCustomerIsLookedFor_ThenNoneIsAnswered(string answer)
+    {
+        // Given: a customer with another email, or one without an email or an id, is never taken for the one asked
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Client().FindCustomerAsync(Email, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Null(result.Value!.CustomerId);
+    }
+
+    [Fact]
+    public async Task GivenSeveralCustomers_WhenTheCustomerIsLookedFor_ThenTheOneWithTheEmailIsAnswered()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK,
+            PaddleStub.Customers(("ctm_fake_0002", "grace@example.com"), (CustomerId, Email)));
+
+        // When
+        var result = await stub.Client().FindCustomerAsync(Email, Token);
+
+        // Then
+        Assert.Equal(CustomerId, result.Value!.CustomerId);
+    }
+
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("{}")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{\"id\":\"ctm_fake_0001\",\"email\":\"ada@example.com\"}}")]
+    public async Task GivenAListTheCallCannotRead_WhenTheCustomerIsLookedFor_ThenItIsUnavailable(string answer)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Client().FindCustomerAsync(Email, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenPaddleRefusesOrFails_WhenTheCustomerIsLookedFor_ThenTheOutcomeIsTheClients()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.Forbidden,
+            PaddleStub.Error("forbidden"));
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.CustomersPath, HttpStatusCode.InternalServerError);
+        stub.Handler.AnswerTimeout(HttpMethod.Get, PaddleStub.CustomersPath);
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Get, PaddleStub.CustomersPath);
+        var client = stub.Client();
+
+        // When
+        var refused = await client.FindCustomerAsync(Email, Token);
+        var failed = await client.FindCustomerAsync(Email, Token);
+        var timedOut = await client.FindCustomerAsync(Email, Token);
+        var unreachable = await client.FindCustomerAsync(Email, Token);
+
+        // Then (FR-CL-02 – FR-CL-05)
+        Assert.Equal((BillingOutcomes.Rejected, "forbidden"), (refused.Outcome, refused.ErrorCode));
+        Assert.Equal(BillingOutcomes.Unavailable, failed.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreachable.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenAnEmail_WhenACustomerIsCreated_ThenItIsPostedAndItsIdIsAnswered()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.CustomersPath, HttpStatusCode.Created,
+            PaddleStub.Customer(CustomerId, Email));
+
+        // When
+        var result = await stub.Client().CreateCustomerAsync(Email, Token);
+
+        // Then: the email and nothing else (FR-CK-21)
+        Assert.Equal((BillingOutcomes.Ok, CustomerId), (result.Outcome, result.Value));
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Post, PaddleStub.CustomersPath, ""), (request.Method, request.Path, request.Query));
+        var member = Assert.Single(Body(stub).EnumerateObject());
+        Assert.Equal(("email", Email), (member.Name, member.Value.GetString()));
+    }
+
+    [Fact]
+    public async Task GivenTheEmailIsTaken_WhenACustomerIsCreated_ThenItIsRejectedWithPaddlesCode()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.CustomersPath, HttpStatusCode.Conflict,
+            PaddleStub.Error(PaddleStub.CustomerAlreadyExists));
+
+        // When
+        var result = await stub.Client().CreateCustomerAsync(Email, Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "customer_already_exists"), (result.Outcome, result.ErrorCode));
+    }
+
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{\"email\":\"ada@example.com\"}}")]
+    [InlineData("{\"data\":{\"id\":\"\",\"email\":\"ada@example.com\"}}")]
+    public async Task GivenACustomerWithoutAnId_WhenACustomerIsCreated_ThenItIsUnavailable(string answer)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.CustomersPath, HttpStatusCode.Created, answer);
+
+        // When
+        var result = await stub.Client().CreateCustomerAsync(Email, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenPaddleFails_WhenACustomerIsCreated_ThenItIsUnavailable()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.CustomersPath, HttpStatusCode.ServiceUnavailable);
+        stub.Handler.AnswerTimeout(HttpMethod.Post, PaddleStub.CustomersPath);
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Post, PaddleStub.CustomersPath);
+        var client = stub.Client();
+
+        // Then (FR-CL-03 – FR-CL-05)
+        Assert.Equal(BillingOutcomes.Unavailable, (await client.CreateCustomerAsync(Email, Token)).Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, (await client.CreateCustomerAsync(Email, Token)).Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, (await client.CreateCustomerAsync(Email, Token)).Outcome);
+    }
+}

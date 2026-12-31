@@ -81,7 +81,7 @@ public sealed class PaddleFixture : IBillingProviderFixture
         _stub.ProofOptions = proofOptions;
         services.AddPaddleBilling(read, prefix, new PaddleRegistrationOptions { ReferenceProof = proofOptions });
         services.AddHttpClient(PaddleBillingRegistration.HttpClientName)
-            .ConfigurePrimaryHttpMessageHandler(() => _stub.Handler);
+            .ConfigurePrimaryHttpMessageHandler(() => _stub.Transport);
     }
 
     /// <inheritdoc />

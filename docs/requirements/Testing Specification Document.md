@@ -123,11 +123,12 @@ public class PaddleBillingProviderTests
         // Given: a provider over a stub that records every request
         using var stub = PaddleStub.Start();
         var provider = stub.Provider();
-        var request = CheckoutRequest.ForSubscription("pro", BillingCycles.Monthly, "ref-1")
-            with { Style = CheckoutStyles.Hosted };
+        var request = CheckoutRequest.ForSubscription("starter", BillingCycles.Monthly, "order-1",
+            CheckoutStyles.Hosted);
 
         // When
-        var result = await provider.CreateCheckoutAsync(request, CancellationToken.None);
+        var result = await provider.CreateCheckoutAsync(request, "checkout-key-1",
+            TestContext.Current.CancellationToken);
 
         // Then
         Assert.Equal(BillingOutcomes.Rejected, result.Outcome);
