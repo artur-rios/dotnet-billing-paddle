@@ -35,6 +35,8 @@ public sealed class PaddleHttpLoggingTests
 
     private static readonly string s_subscriptionPath = PaddleStub.SubscriptionPath(SubscriptionId);
 
+    private static readonly string s_subscriptionCancelPath = PaddleStub.SubscriptionCancelPath(SubscriptionId);
+
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     // A stub whose transaction, with its customer, is read open: what a cancel finds before it cancels.
@@ -63,6 +65,10 @@ public sealed class PaddleHttpLoggingTests
 
     private static Task<BillingResult<bool>> ChangeQuantityAsync(PaddleStub stub) =>
         stub.Provider().ChangeQuantityAsync(SubscriptionId, 5, Key, Token);
+
+    private static Task<BillingResult<bool>> CancelSubscriptionAsync(PaddleStub stub,
+        SubscriptionCancellationTimings timing = SubscriptionCancellationTimings.Immediately) =>
+        stub.Provider().CancelSubscriptionAsync(SubscriptionId, timing, Key, Token);
 
     // The one line a failed call logs: a warning of the client's, with nothing but what its message shows.
     private static CapturedLog TheLine(PaddleStub stub, params string[] arguments)
@@ -811,6 +817,112 @@ public sealed class PaddleHttpLoggingTests
         await provider.ChangeQuantityAsync(SubscriptionId, 5, Key.PadRight(256, 'k'), Token);
         await provider.ChangeQuantityAsync(SubscriptionId, 0, Key, Token);
         await provider.ChangeQuantityAsync("..", 5, Key, Token);
+
+        // Then
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Theory]
+    [InlineData(SubscriptionCancellationTimings.Immediately)]
+    [InlineData(SubscriptionCancellationTimings.AtPeriodEnd)]
+    public async Task GivenACancellationPaddleRefuses_WhenItIsLogged_ThenTheSubscriptionsIdAndTheAppsKeyAreNot(
+        SubscriptionCancellationTimings timing)
+    {
+        // Given: Paddle's refusal names the subscription in its detail, which is never read
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_subscriptionCancelPath, HttpStatusCode.BadRequest,
+            "{\"error\":{\"code\":\"subscription_is_canceled_action_invalid\"," +
+            $"\"detail\":\"{SubscriptionId} of {CustomerId} is canceled.\"}}}}");
+
+        // When
+        await CancelSubscriptionAsync(stub, timing);
+
+        // Then (FR-CL-09, FR-CL-10): the path template, never the address the request went to
+        Assert.Equal(s_subscriptionCancelPath, Assert.Single(stub.Requests).Path);
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal(
+            "Paddle refused POST /subscriptions/{id}/cancel with 400 subscription_is_canceled_action_invalid",
+            line.Message);
+    }
+
+    [Fact]
+    public async Task GivenACancellationThatFails_WhenItIsLogged_ThenOnlyTheMethodThePathTemplateAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on the one request a cancellation makes
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Post, s_subscriptionCancelPath, HttpStatusCode.BadGateway,
+            $"{{\"echo\":\"{SubscriptionId} {PaddleSettings.ApiKey} {Key} {CustomerId}\"}}");
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Post, s_subscriptionCancelPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Post, s_subscriptionCancelPath);
+
+        // When
+        await CancelSubscriptionAsync(failing);
+        await CancelSubscriptionAsync(timingOut);
+        await CancelSubscriptionAsync(unreachable);
+
+        // Then
+        Assert.Equal("Paddle failed POST /subscriptions/{id}/cancel with 502",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on POST /subscriptions/{id}/cancel",
+            TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on POST /subscriptions/{id}/cancel",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenACancellationAnsweredWithWhatIsNotJson_WhenItIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_subscriptionCancelPath, HttpStatusCode.OK,
+            $"<html>{SubscriptionId} {CustomerId}</html>", "text/html");
+
+        // When
+        await CancelSubscriptionAsync(stub);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered POST /subscriptions/{id}/cancel with 200, but not what was asked",
+            line.Message);
+    }
+
+    [Theory]
+    [InlineData(SubscriptionCancellationTimings.Immediately)]
+    [InlineData(SubscriptionCancellationTimings.AtPeriodEnd)]
+    public async Task GivenASubscriptionThatIsCanceled_WhenPaddleAnswersItsCall_ThenNothingIsLogged(
+        SubscriptionCancellationTimings timing)
+    {
+        // Given: the cancellation, accepted, answered with the subscription, which names its customer
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_subscriptionCancelPath, HttpStatusCode.OK,
+            PaddleStub.CanceledSubscription(SubscriptionId, timing == SubscriptionCancellationTimings.AtPeriodEnd));
+
+        // When
+        var result = await CancelSubscriptionAsync(stub, timing);
+
+        // Then: the package logs only failures, and the client factory logs nothing (FR-CL-11)
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Single(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenACancellationTheLibraryRefuses_WhenItIsAnswered_ThenNothingIsLogged()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+
+        // When: no key, a key too long, a timing the contract does not define, and an id that names no subscription
+        await provider.CancelSubscriptionAsync(SubscriptionId, SubscriptionCancellationTimings.Immediately, "",
+            Token);
+        await provider.CancelSubscriptionAsync(SubscriptionId, SubscriptionCancellationTimings.AtPeriodEnd,
+            Key.PadRight(256, 'k'), Token);
+        await provider.CancelSubscriptionAsync(SubscriptionId, (SubscriptionCancellationTimings)42, Key, Token);
+        await provider.CancelSubscriptionAsync("..", SubscriptionCancellationTimings.Immediately, Key, Token);
 
         // Then
         Assert.Empty(stub.Requests);

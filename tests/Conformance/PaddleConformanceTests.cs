@@ -47,9 +47,10 @@ public static class PaddleConformanceTests
     public sealed class ReferenceProof : ReferenceProofConformance<PaddleFixture>;
 
     /// <summary>
-    ///     UC-05's and UC-06's part of the subscription suite: the library's own refusal of a plan change, and of a
-    ///     quantity change, is answered before any call. <c>SubscriptionConformance&lt;PaddleFixture&gt;</c> also
-    ///     cancels a subscription and reads whether one is canceled, so UC-08 derives it and deletes this class.
+    ///     UC-05's to UC-07's part of the subscription suite: the library's own refusal of a plan change, and of a
+    ///     quantity change, is answered before any call, and a cancellation reaches Paddle with the timing asked.
+    ///     <c>SubscriptionConformance&lt;PaddleFixture&gt;</c> also reads whether a subscription is canceled, so UC-08
+    ///     derives it and deletes this class.
     /// </summary>
     public sealed class ChangingASubscription : ConformanceSuite<PaddleFixture>
     {
@@ -80,10 +81,27 @@ public static class PaddleConformanceTests
                     (result.Outcome, result.ErrorCode));
                 Assert.Empty(check.Stub.Calls);
             });
+
+        [Fact]
+        public Task GivenEachTiming_WhenTheKitCancelsASubscription_ThenItReachesTheStubWithThatTimingAndIsOk() =>
+            CheckAsync(async check =>
+            {
+                foreach (var timing in Enum.GetValues<SubscriptionCancellationTimings>())
+                {
+                    check.Stub.Answer(ProviderOperations.CancelSubscription, StubAnswer.Ok());
+                    var before = check.Stub.Calls.Count;
+
+                    var result = await CancelSubscriptionAsync(check, timing);
+
+                    Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+                    Assert.Equal(new StubCall(ProviderOperations.CancelSubscription) { CancellationTiming = timing },
+                        Assert.Single(check.Stub.Calls.Skip(before)));
+                }
+            });
     }
 
     /// <summary>
-    ///     UC-02's to UC-06's part of the result suite. <c>BillingResultConformance&lt;PaddleFixture&gt;</c> calls all
+    ///     UC-02's to UC-07's part of the result suite. <c>BillingResultConformance&lt;PaddleFixture&gt;</c> calls all
     ///     nine operations, so UC-10 derives it and deletes this class.
     /// </summary>
     public sealed class AnsweringACheckout : ConformanceSuite<PaddleFixture>
@@ -385,6 +403,73 @@ public static class PaddleConformanceTests
                     (overLong.Outcome, overLong.ErrorCode));
                 Assert.Empty(check.Stub.Calls);
             });
+
+        [Fact]
+        public Task GivenTheStubAnswersOk_WhenTheKitCancelsASubscription_ThenItIsOkWithTrue() =>
+            CheckAsync(async check =>
+            {
+                check.Stub.Answer(ProviderOperations.CancelSubscription, StubAnswer.Ok());
+
+                var result = await CancelSubscriptionAsync(check);
+
+                Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+                Assert.Equal(
+                    new StubCall(ProviderOperations.CancelSubscription)
+                    {
+                        CancellationTiming = SubscriptionCancellationTimings.Immediately
+                    }, Assert.Single(check.Stub.Calls));
+            });
+
+        [Fact]
+        public Task GivenTheStubRefusesWithACode_WhenTheKitCancelsASubscription_ThenItIsRejectedWithThatCode() =>
+            CheckAsync(async check =>
+            {
+                var code = $"kit_refused_{check.Sentinels.Tag}";
+                check.Stub.Answer(ProviderOperations.CancelSubscription, StubAnswer.ClientError(code));
+
+                var result = await CancelSubscriptionAsync(check);
+
+                Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+            });
+
+        [Fact]
+        public Task GivenTheStubFailsInEveryWay_WhenTheKitCancelsASubscription_ThenItIsUnavailableAndNeverThrows() =>
+            CheckAsync(async check =>
+            {
+                StubAnswer[] failures =
+                [
+                    StubAnswer.ServerError(), StubAnswer.Timeout(), StubAnswer.NetworkFailure(),
+                    StubAnswer.NotWhatWasAsked()
+                ];
+
+                foreach (var failure in failures)
+                {
+                    check.Stub.Answer(ProviderOperations.CancelSubscription, failure);
+
+                    var result = await CancelSubscriptionAsync(check);
+
+                    Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+                }
+            });
+
+        [Fact]
+        public Task GivenAMissingOrOverLongKey_WhenTheKitCancelsASubscription_ThenItIsRejectedBeforeAnyStubCall() =>
+            CheckAsync(async check =>
+            {
+                var id = check.Sentinels.Next(SentinelKinds.SubscriptionId);
+                var tooLong = check.Sentinels.Next(SentinelKinds.Key).PadRight(IdempotencyKeys.MaxLength + 1, 'k');
+
+                var missing = await check.Provider.CancelSubscriptionAsync(id,
+                    SubscriptionCancellationTimings.Immediately, "", check.CancellationToken);
+                var overLong = await check.Provider.CancelSubscriptionAsync(id,
+                    SubscriptionCancellationTimings.Immediately, tooLong, check.CancellationToken);
+
+                Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyMissing),
+                    (missing.Outcome, missing.ErrorCode));
+                Assert.Equal((BillingOutcomes.Rejected, BillingErrorCodes.IdempotencyKeyTooLong),
+                    (overLong.Outcome, overLong.ErrorCode));
+                Assert.Empty(check.Stub.Calls);
+            });
     }
 
     // The checkout the kit opens: a subscription to the catalog plan, monthly, for one unit, with a reference of the
@@ -417,5 +502,12 @@ public static class PaddleConformanceTests
     // and a key of the check's own, which no log line may carry.
     private static Task<BillingResult<bool>> ChangeQuantityAsync(CheckContext check) =>
         check.Provider.ChangeQuantityAsync(check.Sentinels.Next(SentinelKinds.SubscriptionId), 2,
+            check.Sentinels.Next(SentinelKinds.Key), check.CancellationToken);
+
+    // A cancellation, at once as the kit asks unless the check says otherwise, of a subscription the stub was never
+    // told of, under an id and a key of the check's own, which no log line may carry.
+    private static Task<BillingResult<bool>> CancelSubscriptionAsync(CheckContext check,
+        SubscriptionCancellationTimings timing = SubscriptionCancellationTimings.Immediately) =>
+        check.Provider.CancelSubscriptionAsync(check.Sentinels.Next(SentinelKinds.SubscriptionId), timing,
             check.Sentinels.Next(SentinelKinds.Key), check.CancellationToken);
 }

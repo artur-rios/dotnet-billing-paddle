@@ -95,6 +95,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Rejected with Paddle's error code; a failure, a timeout and an unreachable Paddle, on the read or on the change,
   are Unavailable, and so is a subscription read without a first item of a price and at least one seat. Neither the
   price's range nor the subscription's status is held against the change: both are Paddle's to say.
+- Canceling a subscription (UC-07, #9): `CancelSubscriptionAsync` asks Paddle to cancel a subscription, with one
+  request and without reading it first: Immediately with `effective_from` `immediately`, so Paddle takes no further
+  payment, or AtPeriodEnd with `next_billing_period`, which Paddle records as a scheduled change, keeping the
+  subscription's status until its period ends. Both answer Ok with `true`. A missing or over-long idempotency key
+  is Rejected with the library's `billing.` code before Paddle is called; the key is not sent, since Paddle takes
+  none, and a cancellation repeated after a timeout asks Paddle again. An id that is empty, `.` or `..`, which
+  names no subscription, is Rejected with no error code before Paddle is called. Every refusal of Paddle's is
+  Rejected with Paddle's error code, as for a subscription that is canceled already or within 30 minutes of its
+  next billing, or an id it does not know: none is read as canceled, and the app can ask whether the subscription
+  is. A failure, a timeout and an unreachable Paddle are Unavailable, and so is a timing that is neither
+  Immediately nor AtPeriodEnd, for which Paddle is not called.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.

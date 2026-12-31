@@ -328,10 +328,69 @@ public sealed class PaddleBillingProvider : IBillingProvider
             cancellationToken);
     }
 
-    /// <inheritdoc />
-    public Task<BillingResult<bool>> CancelSubscriptionAsync(string subscriptionId,
-        SubscriptionCancellationTimings timing, string idempotencyKey, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("UC-07 cancels a subscription.");
+    /// <summary>
+    ///     Cancels a subscription, with the one request that asks Paddle to: at once
+    ///     (<c>effective_from</c> <c>immediately</c>), so that Paddle takes no further payment, or at the end of its
+    ///     billing period (<c>next_billing_period</c>), so that the customer keeps what was paid for.
+    /// </summary>
+    /// <remarks>
+    ///     Canceled at the end of its period, the subscription keeps its status at Paddle, with the cancellation as
+    ///     its scheduled change: until Paddle ends it, its events report it canceling at period end, with the date,
+    ///     and it is not canceled yet. The subscription is not read first: whether it can be canceled, and when, is
+    ///     Paddle's to say, which refuses, for one, to schedule the cancellation of a paused subscription. A repeat
+    ///     asks Paddle again, which changes nothing again: Paddle refuses to cancel a subscription that is canceled
+    ///     already, and that refusal is answered Rejected, never Ok on a guess; the app can ask whether the
+    ///     subscription is canceled.
+    /// </remarks>
+    /// <param name="subscriptionId">Paddle's id of the subscription.</param>
+    /// <param name="timing">Immediately, or at the end of the current billing period.</param>
+    /// <param name="idempotencyKey">The app's key, checked and not sent: Paddle takes none.</param>
+    /// <param name="cancellationToken">The caller's token; cancelling it is the only way the call throws.</param>
+    /// <returns>
+    ///     Ok with true when Paddle canceled the subscription, or scheduled its cancellation. Rejected with a
+    ///     <see cref="BillingErrorCodes" /> code, Paddle not called, for a missing or over-long key; Rejected with no
+    ///     code, Paddle not called, for an id that is empty, <c>.</c> or <c>..</c>, which names no subscription;
+    ///     Rejected with Paddle's error code for every refusal of Paddle's, as for a subscription that is canceled
+    ///     already or within 30 minutes of its next billing, or an id it does not know. Unavailable when Paddle
+    ///     fails, times out or cannot be reached, and, Paddle not called, for a timing that is neither Immediately
+    ///     nor AtPeriodEnd, which is never guessed into either.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="subscriptionId" /> is null.</exception>
+    public async Task<BillingResult<bool>> CancelSubscriptionAsync(string subscriptionId,
+        SubscriptionCancellationTimings timing, string idempotencyKey, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(subscriptionId);
+
+        if (IdempotencyKeys.Validate(idempotencyKey) is { } keyRefused)
+        {
+            return BillingResult<bool>.Rejected(keyRefused);
+        }
+
+        // When Paddle is asked to cancel, in its words (FR-SU-06, FR-SU-10).
+        var effectiveFrom = timing switch
+        {
+            SubscriptionCancellationTimings.Immediately => PaddleClient.Immediately,
+            SubscriptionCancellationTimings.AtPeriodEnd => PaddleClient.NextBillingPeriod,
+            _ => null
+        };
+
+        // A timing the contract does not define, which only a cast makes: sent as either of Paddle's, it would end
+        // a subscription on a guess, so nothing is asked of Paddle.
+        if (effectiveFrom is null)
+        {
+            return BillingResult<bool>.Unavailable();
+        }
+
+        // Such an id's address is no subscription's cancellation: an empty id leaves /subscriptions//cancel, "."
+        // resolves to /subscriptions/cancel, and ".." to /cancel, outside the subscriptions altogether. Nothing is
+        // asked of it, least of all a change. It is refused with no code: none is Paddle's, and the contract has none.
+        if (!PaddleClient.IsOneSegment(subscriptionId))
+        {
+            return BillingResult<bool>.Rejected(null);
+        }
+
+        return await Client.CancelSubscriptionAsync(subscriptionId, effectiveFrom, cancellationToken);
+    }
 
     /// <inheritdoc />
     public Task<BillingResult<SubscriptionCancellationStates>> GetSubscriptionStateAsync(string subscriptionId,
