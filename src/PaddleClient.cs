@@ -23,6 +23,11 @@ internal sealed record PaddleCheckout(
 /// <param name="CustomerId">Paddle's id of the customer with that email; null when Paddle has none.</param>
 internal sealed record PaddleCustomerMatch(string? CustomerId);
 
+/// <summary>The item a subscription is billed for: the first of its items, the one the package sold.</summary>
+/// <param name="PriceId">Paddle's id of the item's price.</param>
+/// <param name="Quantity">How many seats the item is for: at least one.</param>
+internal sealed record PaddleSubscriptionItem(string PriceId, int Quantity);
+
 /// <summary>
 ///     Paddle's REST API: the calls billing makes, through the <see cref="HttpClient" /> the registration configures
 ///     with the environment's address, the timeout and the API key as a bearer token. Each use case adds its calls.
@@ -54,6 +59,11 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
     private const string TransactionPath = "transactions/{id}";
 
     private const string CustomersPath = "customers";
+
+    private const string SubscriptionsPath = "subscriptions";
+
+    // One subscription's path as it is logged: never with the id.
+    private const string SubscriptionPath = "subscriptions/{id}";
 
     /// <summary>The address the calls go to.</summary>
     public Uri? BaseAddress => http.BaseAddress;
@@ -184,6 +194,62 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
             _ => new CheckoutCancellation(CheckoutCancellationStates.Canceled), cancellationToken);
 
     /// <summary>
+    ///     Reads the item a subscription is billed for (<c>GET /subscriptions/{id}</c>): its first item's price and
+    ///     seats, which a change of plan or of quantity sends back with the one it changes, since Paddle replaces the
+    ///     whole item list (FR-SU-05).
+    /// </summary>
+    /// <param name="subscriptionId">Paddle's id of the subscription, sent as one escaped path segment.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with the item, whatever the subscription's status: whether it may be changed is Paddle's to say.
+    ///     Unavailable when the answer holds no first item with its price's id and a whole number of seats of at
+    ///     least one.
+    /// </returns>
+    public Task<BillingResult<PaddleSubscriptionItem>> GetSubscriptionItemAsync(string subscriptionId,
+        CancellationToken cancellationToken) =>
+        SendAsync(HttpMethod.Get, $"{SubscriptionsPath}/{Uri.EscapeDataString(subscriptionId)}", SubscriptionPath,
+            null, ReadItem, cancellationToken);
+
+    /// <summary>
+    ///     Replaces a subscription's items with one (<c>PATCH /subscriptions/{id}</c>), prorated and charged at once
+    ///     (<c>proration_billing_mode</c> <c>prorated_immediately</c>, FR-SU-02). The caller reads the subscription
+    ///     first (<see cref="GetSubscriptionItemAsync" />) and sends what it does not change as it read it.
+    /// </summary>
+    /// <param name="subscriptionId">
+    ///     Paddle's id of the subscription, sent as one escaped path segment: one <see cref="IsOneSegment" /> accepts.
+    /// </param>
+    /// <param name="item">The price and the seats the subscription is billed for from now on.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with true for a 2xx in JSON, whatever it holds: the call asks for nothing back, and Paddle's 2xx is its
+    ///     word that the items were replaced. Rejected with Paddle's error code when Paddle refuses, as it does for a
+    ///     canceled subscription or one about to be billed.
+    /// </returns>
+    public async Task<BillingResult<bool>> ReplaceSubscriptionItemAsync(string subscriptionId,
+        PaddleSubscriptionItem item, CancellationToken cancellationToken)
+    {
+        var body = new Dictionary<string, object?>
+        {
+            ["items"] = new[]
+            {
+                new Dictionary<string, object> { ["price_id"] = item.PriceId, ["quantity"] = item.Quantity }
+            },
+            ["proration_billing_mode"] = "prorated_immediately"
+        };
+
+        // Nothing is read back: the item sent stands for Paddle's 2xx.
+        var sent = await SendAsync(HttpMethod.Patch, $"{SubscriptionsPath}/{Uri.EscapeDataString(subscriptionId)}",
+            SubscriptionPath, body, _ => item, cancellationToken);
+
+        return sent.Outcome switch
+        {
+            BillingOutcomes.Ok => BillingResult<bool>.Ok(true),
+            BillingOutcomes.Rejected => BillingResult<bool>.Rejected(sent.ErrorCode),
+            _ => BillingResult<bool>.Unavailable()
+        };
+    }
+
+    /// <summary>
     ///     Whether an id, escaped, is one segment of a path, so that a request for it goes to the one resource it
     ///     names. An empty id leaves the path at its collection; <c>.</c> and <c>..</c>, which escaping leaves as they
     ///     are, are resolved away before a request is sent, to the collection and to what is above it.
@@ -220,6 +286,32 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
 
         return new PaddleCustomerMatch(null);
     }
+
+    // The item a subscription is billed for: its first, with its price's id and its seats. One without either is no
+    // subscription the package can change: what it does not change would be sent as a guess.
+    private static PaddleSubscriptionItem? ReadItem(JsonElement root) =>
+        Member(root, "data") is { } subscription && FirstItem(subscription) is { } item &&
+        Text(item, "price", "id") is { Length: > 0 } priceId && Quantity(item) is { } quantity
+            ? new PaddleSubscriptionItem(priceId, quantity)
+            : null;
+
+    /// <summary>The first of a subscription's or a transaction's items: the one the package sold.</summary>
+    /// <param name="entity">The subscription or the transaction, as Paddle writes it.</param>
+    /// <returns>The item; null when there is none or the first is no object.</returns>
+    internal static JsonElement? FirstItem(JsonElement entity) =>
+        Member(entity, "items") is { ValueKind: JsonValueKind.Array } items && items.GetArrayLength() > 0 &&
+        items[0].ValueKind == JsonValueKind.Object
+            ? items[0]
+            : null;
+
+    /// <summary>An item's seats or units.</summary>
+    /// <param name="item">The item, as Paddle writes it.</param>
+    /// <returns>The quantity; null when it is no whole number of at least one.</returns>
+    internal static int? Quantity(JsonElement item) =>
+        Member(item, "quantity") is { ValueKind: JsonValueKind.Number } number &&
+        number.TryGetInt32(out var quantity) && quantity >= 1
+            ? quantity
+            : null;
 
     /// <summary>The member a path of names leads to, through objects only.</summary>
     /// <param name="element">Where the path starts.</param>

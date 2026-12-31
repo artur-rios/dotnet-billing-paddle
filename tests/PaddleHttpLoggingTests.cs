@@ -23,6 +23,7 @@ public sealed class PaddleHttpLoggingTests
     private const string Email = "not-to-be-logged@example.com";
     private const string CustomerId = "ctm_fake_customer_not_to_be_logged";
     private const string TransactionId = "txn_fake_transaction_not_to_be_logged";
+    private const string SubscriptionId = "sub_fake_subscription_not_to_be_logged";
 
     private static readonly CheckoutRequest s_checkout = CheckoutRequest.ForSubscription("starter",
         BillingCycles.Monthly, Reference, CheckoutStyles.Embedded, customerId: CustomerId, couponCode: "launch");
@@ -31,6 +32,8 @@ public sealed class PaddleHttpLoggingTests
         BillingCycles.Monthly, Reference, CheckoutStyles.Embedded, customerEmail: Email);
 
     private static readonly string s_transactionPath = PaddleStub.TransactionPath(TransactionId);
+
+    private static readonly string s_subscriptionPath = PaddleStub.SubscriptionPath(SubscriptionId);
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
@@ -43,6 +46,19 @@ public sealed class PaddleHttpLoggingTests
 
         return stub;
     }
+
+    // A stub whose subscription, with its customer, is read: what a plan change finds before it changes it.
+    private static PaddleStub Subscribed()
+    {
+        var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.StarterMonthly, 3));
+
+        return stub;
+    }
+
+    private static Task<BillingResult<bool>> ChangePlanAsync(PaddleStub stub) =>
+        stub.Provider().ChangePlanAsync(SubscriptionId, "growth", BillingCycles.Yearly, Key, Token);
 
     // The one line a failed call logs: a warning of the client's, with nothing but what its message shows.
     private static CapturedLog TheLine(PaddleStub stub, params string[] arguments)
@@ -68,8 +84,10 @@ public sealed class PaddleHttpLoggingTests
         foreach (var sensitive in new[]
                  {
                      PaddleSettings.ApiKey, PaddleSettings.WebhookSecret, Key, Reference, proof, Email,
-                     Uri.EscapeDataString(Email), CustomerId, TransactionId, PaddleSettings.StarterMonthly,
-                     PaddleSettings.LaunchDiscount, PaddleSettings.CheckoutUrl, "sandbox-api.paddle.com", "custom_data"
+                     Uri.EscapeDataString(Email), CustomerId, TransactionId, SubscriptionId,
+                     PaddleEvents.CustomerId, PaddleSettings.StarterMonthly, PaddleSettings.GrowthYearly,
+                     PaddleSettings.LaunchDiscount, PaddleSettings.CheckoutUrl, "sandbox-api.paddle.com", "custom_data",
+                     "price_id"
                  })
         {
             Assert.DoesNotContain(sensitive, logged);
@@ -484,6 +502,158 @@ public sealed class PaddleHttpLoggingTests
         await stub.Provider().CancelCheckoutAsync(TransactionId, "", Token);
         await stub.Provider().CancelCheckoutAsync(TransactionId, Key.PadRight(256, 'k'), Token);
         await stub.Provider().CancelCheckoutAsync("..", Key, Token);
+
+        // Then
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAPlanChangePaddleRefuses_WhenItIsLogged_ThenTheSubscriptionsIdAndTheAppsKeyAreNot()
+    {
+        // Given: Paddle's refusal names the subscription in its detail, which is never read
+        using var stub = Subscribed();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.BadRequest,
+            "{\"error\":{\"code\":\"subscription_update_when_canceled\"," +
+            $"\"detail\":\"{SubscriptionId} is canceled.\"}}}}");
+
+        // When
+        await ChangePlanAsync(stub);
+
+        // Then (FR-CL-09, FR-CL-10)
+        Assert.Equal(new[] { s_subscriptionPath, s_subscriptionPath }, stub.Requests.Select(request => request.Path));
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused PATCH /subscriptions/{id} with 400 subscription_update_when_canceled",
+            line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAPlanChangeThatFails_WhenItIsLogged_ThenOnlyTheMethodThePathTemplateAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on the request that changes
+        using var failing = Subscribed();
+        failing.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.BadGateway,
+            $"{{\"echo\":\"{SubscriptionId} {PaddleSettings.ApiKey} {Key} {PaddleSettings.GrowthYearly}\"}}");
+        using var timingOut = Subscribed();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Patch, s_subscriptionPath);
+        using var unreachable = Subscribed();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Patch, s_subscriptionPath);
+
+        // When
+        await ChangePlanAsync(failing);
+        await ChangePlanAsync(timingOut);
+        await ChangePlanAsync(unreachable);
+
+        // Then
+        Assert.Equal("Paddle failed PATCH /subscriptions/{id} with 502",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on PATCH /subscriptions/{id}", TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on PATCH /subscriptions/{id}",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenAPlanChangeAnsweredWithWhatIsNotJson_WhenItIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given
+        using var stub = Subscribed();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.OK,
+            $"<html>{SubscriptionId} {PaddleSettings.GrowthYearly}</html>", "text/html");
+
+        // When
+        await ChangePlanAsync(stub);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered PATCH /subscriptions/{id} with 200, but not what was asked", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAPlanChangeWhoseReadPaddleRefuses_WhenItIsLogged_ThenTheLineIsTheReads()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.NotFound,
+            $"{{\"error\":{{\"code\":\"not_found\",\"detail\":\"No {SubscriptionId}.\"}}}}");
+
+        // When
+        await ChangePlanAsync(stub);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused GET /subscriptions/{id} with 404 not_found", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAPlanChangeWhoseReadFails_WhenItIsLogged_ThenOnlyTheMethodThePathTemplateAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on the read a plan change starts with
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.ServiceUnavailable,
+            $"{{\"echo\":\"{SubscriptionId} {PaddleSettings.ApiKey} {Key}\"}}");
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Get, s_subscriptionPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Get, s_subscriptionPath);
+
+        // When
+        await ChangePlanAsync(failing);
+        await ChangePlanAsync(timingOut);
+        await ChangePlanAsync(unreachable);
+
+        // Then
+        Assert.Equal("Paddle failed GET /subscriptions/{id} with 503",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on GET /subscriptions/{id}", TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on GET /subscriptions/{id}",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionWithoutAnItem_WhenThePlanChangesReadIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given: a subscription the read finds no item in, which names its customer
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.SubscriptionOf(SubscriptionId, "active"));
+
+        // When
+        await ChangePlanAsync(stub);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered GET /subscriptions/{id} with 200, but not what was asked", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAPlanThatChanges_WhenPaddleAnswersItsCalls_ThenNothingIsLogged()
+    {
+        // Given: the read and the change, both accepted
+        using var stub = Subscribed();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.GrowthYearly, 3));
+
+        // When
+        var result = await ChangePlanAsync(stub);
+
+        // Then: the package logs only failures, and the client factory logs nothing (FR-CL-11)
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Equal(2, stub.Requests.Count);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAPlanChangeTheLibraryRefuses_WhenItIsAnswered_ThenNothingIsLogged()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+
+        // When: no key, a key too long, a plan the price map lacks, and an id that names no subscription
+        await provider.ChangePlanAsync(SubscriptionId, "growth", BillingCycles.Yearly, "", Token);
+        await provider.ChangePlanAsync(SubscriptionId, "growth", BillingCycles.Yearly, Key.PadRight(256, 'k'), Token);
+        await provider.ChangePlanAsync(SubscriptionId, "plan-not-to-be-logged", BillingCycles.Yearly, Key, Token);
+        await provider.ChangePlanAsync("..", "growth", BillingCycles.Yearly, Key, Token);
 
         // Then
         Assert.Empty(stub.Requests);

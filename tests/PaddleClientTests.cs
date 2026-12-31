@@ -14,6 +14,7 @@ namespace ArturRios.Billing.Paddle.Tests;
 public sealed class PaddleClientTests
 {
     private const string TransactionId = "txn_fake_0001";
+    private const string SubscriptionId = "sub_fake_0001";
     private const string CustomerId = "ctm_fake_0001";
     private const string Email = "ada@example.com";
 
@@ -22,6 +23,11 @@ public sealed class PaddleClientTests
         PaddleSettings.CheckoutUrl);
 
     private static readonly string s_transactionPath = PaddleStub.TransactionPath(TransactionId);
+
+    private static readonly string s_subscriptionPath = PaddleStub.SubscriptionPath(SubscriptionId);
+
+    // The item a plan change replaces a subscription's with.
+    private static readonly PaddleSubscriptionItem s_item = new(PaddleSettings.GrowthYearly, 3);
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
@@ -683,6 +689,281 @@ public sealed class PaddleClientTests
         Assert.Equal(BillingOutcomes.Ok, result.Outcome);
         var request = Assert.Single(stub.Requests);
         Assert.Equal(("/transactions/txn%20fake%2F0001%3Fstatus%3Dpaid%26x%23y", ""), (request.Path, request.Query));
+    }
+
+    [Fact]
+    public async Task GivenASubscription_WhenItsItemIsRead_ThenItsPriceAndItsQuantityAreAnswered()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.StarterMonthly, 7));
+
+        // When
+        var result = await stub.Client().GetSubscriptionItemAsync(SubscriptionId, Token);
+
+        // Then (FR-SU-05)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(new PaddleSubscriptionItem(PaddleSettings.StarterMonthly, 7), result.Value);
+
+        // And: one GET /subscriptions/{id}, with no query and no body
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Get, s_subscriptionPath, "", null),
+            (request.Method, request.Path, request.Query, request.Body));
+    }
+
+    [Theory]
+    [InlineData("active")]
+    [InlineData("trialing")]
+    [InlineData("past_due")]
+    [InlineData("paused")]
+    [InlineData("canceled")]
+    [InlineData("a_status_of_no_document")]
+    public async Task GivenASubscriptionInAnyStatus_WhenItsItemIsRead_ThenTheStatusIsNotHeldAgainstIt(string status)
+    {
+        // Given: whether a subscription in a status may be changed is Paddle's to say, when it is asked to change it
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.GrowthYearly, 2, status));
+
+        // When
+        var result = await stub.Client().GetSubscriptionItemAsync(SubscriptionId, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(new PaddleSubscriptionItem(PaddleSettings.GrowthYearly, 2), result.Value);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionOfSeveralItems_WhenItsItemIsRead_ThenItIsTheFirst()
+    {
+        // Given: the item the package sold is the first, as in a subscription's events (FR-WH-10, FR-WH-11)
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK, PaddleStub.SubscriptionOf(
+            SubscriptionId, "active", PaddleEvents.SubscriptionItem(PaddleSettings.ScaleMonthly, 4, null),
+            PaddleEvents.SubscriptionItem(PaddleSettings.Ebook, 1, null)));
+
+        // When
+        var result = await stub.Client().GetSubscriptionItemAsync(SubscriptionId, Token);
+
+        // Then
+        Assert.Equal(new PaddleSubscriptionItem(PaddleSettings.ScaleMonthly, 4), result.Value);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":3}]}")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":[{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":3}]}]}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\",\"status\":\"active\"}}")]
+    [InlineData("{\"data\":{\"items\":null}}")]
+    [InlineData("{\"data\":{\"items\":[]}}")]
+    [InlineData("{\"data\":{\"items\":{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":3}}}")]
+    [InlineData("{\"data\":{\"items\":[\"pri_fake_starter_monthly\"]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":null,\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":\"pri_fake_starter_monthly\",\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":null},\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":\"\"},\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":17},\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price_id\":\"pri_fake_starter_monthly\",\"quantity\":3}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"}}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":null}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":\"3\"}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":0}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":-2}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":2.5}]}}")]
+    [InlineData("{\"data\":{\"items\":[{\"price\":{\"id\":\"pri_fake_starter_monthly\"},\"quantity\":3000000000}]}}")]
+    public async Task GivenA2xxWithoutAFirstItemOfAPriceAndSeats_WhenASubscriptionsItemIsRead_ThenItIsUnavailable(
+        string answer)
+    {
+        // Given: an answer that holds no first item, or one without its price's id or a whole number of seats of at
+        // least one
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Client().GetSubscriptionItemAsync(SubscriptionId, Token);
+
+        // Then: never a price or a number of seats by a guess (FR-CL-06)
+        Assert.Equal((BillingOutcomes.Unavailable, null, null), (result.Outcome, result.ErrorCode, result.Value));
+    }
+
+    [Fact]
+    public async Task GivenPaddleRefusesOrFails_WhenASubscriptionsItemIsRead_ThenTheOutcomeIsTheClients()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.NotFound,
+            PaddleStub.Error("not_found"));
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.TooManyRequests,
+            PaddleStub.Error("too_many_requests"));
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.BadRequest, "Bad Request",
+            "text/plain");
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.InternalServerError);
+        stub.Handler.AnswerTimeout(HttpMethod.Get, s_subscriptionPath);
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Get, s_subscriptionPath);
+        var client = stub.Client();
+
+        // When
+        var unknown = await client.GetSubscriptionItemAsync(SubscriptionId, Token);
+        var limited = await client.GetSubscriptionItemAsync(SubscriptionId, Token);
+        var refused = await client.GetSubscriptionItemAsync(SubscriptionId, Token);
+        var failed = await client.GetSubscriptionItemAsync(SubscriptionId, Token);
+        var timedOut = await client.GetSubscriptionItemAsync(SubscriptionId, Token);
+        var unreachable = await client.GetSubscriptionItemAsync(SubscriptionId, Token);
+
+        // Then (FR-CL-02 – FR-CL-05)
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (unknown.Outcome, unknown.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, "too_many_requests"), (limited.Outcome, limited.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, null), (refused.Outcome, refused.ErrorCode));
+        Assert.Equal(BillingOutcomes.Unavailable, failed.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreachable.Outcome);
+        Assert.All(new[] { unknown, limited, refused, failed, timedOut, unreachable },
+            result => Assert.Null(result.Value));
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenASubscriptionsItemIsRead_ThenTheIdIsEscaped()
+    {
+        // Given
+        const string id = "sub fake/0001?status=active&x#y";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.SubscriptionPath(id), HttpStatusCode.OK,
+            PaddleStub.Subscription(id, PaddleSettings.StarterMonthly, 1));
+
+        // When
+        var result = await stub.Client().GetSubscriptionItemAsync(id, Token);
+
+        // Then: one path segment, and no query
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal(("/subscriptions/sub%20fake%2F0001%3Fstatus%3Dactive%26x%23y", ""),
+            (request.Path, request.Query));
+    }
+
+    [Fact]
+    public async Task GivenAnItem_WhenASubscriptionsItemsAreReplaced_ThenItIsPatchedProratedImmediately()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.GrowthYearly, 7));
+
+        // When
+        var result = await stub.Client().ReplaceSubscriptionItemAsync(SubscriptionId,
+            new PaddleSubscriptionItem(PaddleSettings.GrowthYearly, 7), Token);
+
+        // Then (FR-SU-02)
+        Assert.Equal((BillingOutcomes.Ok, true, null), (result.Outcome, result.Value, result.ErrorCode));
+
+        // And: one PATCH /subscriptions/{id} with the whole item list, the one item, and how the change is billed,
+        // and nothing else
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Patch, s_subscriptionPath, ""), (request.Method, request.Path, request.Query));
+        Assert.StartsWith("application/json", request.Headers["Content-Type"]);
+        Assert.Equal(
+            "{\"items\":[{\"price_id\":\"pri_fake_growth_yearly\",\"quantity\":7}]," +
+            "\"proration_billing_mode\":\"prorated_immediately\"}", request.Body);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\"}}")]
+    public async Task GivenA2xxInJson_WhenASubscriptionsItemsAreReplaced_ThenItIsDoneWhateverTheAnswerHolds(
+        string answer)
+    {
+        // Given: the change asks for nothing back; Paddle's 2xx is its word that the items were replaced
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Client().ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+
+        // Then (FR-CL-01)
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("{\"data\":")]
+    public async Task GivenA2xxThatIsNotJson_WhenASubscriptionsItemsAreReplaced_ThenItIsUnavailable(string answer)
+    {
+        // Given: an answer that is not Paddle's
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Client().ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal((BillingOutcomes.Unavailable, null, false), (result.Outcome, result.ErrorCode, result.Value));
+    }
+
+    [Fact]
+    public async Task GivenPaddleRefusesOrFails_WhenASubscriptionsItemsAreReplaced_ThenTheOutcomeIsTheClients()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.BadRequest,
+            PaddleStub.Error("subscription_update_when_canceled"));
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.NotFound,
+            PaddleStub.Error("not_found"));
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.TooManyRequests,
+            PaddleStub.Error("too_many_requests"));
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.BadRequest, "Bad Request",
+            "text/plain");
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.InternalServerError);
+        stub.Handler.AnswerTimeout(HttpMethod.Patch, s_subscriptionPath);
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Patch, s_subscriptionPath);
+        var client = stub.Client();
+
+        // When
+        var canceled = await client.ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+        var unknown = await client.ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+        var limited = await client.ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+        var refused = await client.ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+        var failed = await client.ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+        var timedOut = await client.ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+        var unreachable = await client.ReplaceSubscriptionItemAsync(SubscriptionId, s_item, Token);
+
+        // Then (FR-CL-02 – FR-CL-05)
+        Assert.Equal((BillingOutcomes.Rejected, "subscription_update_when_canceled"),
+            (canceled.Outcome, canceled.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (unknown.Outcome, unknown.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, "too_many_requests"), (limited.Outcome, limited.ErrorCode));
+        Assert.Equal((BillingOutcomes.Rejected, null), (refused.Outcome, refused.ErrorCode));
+        Assert.Equal((BillingOutcomes.Unavailable, null), (failed.Outcome, failed.ErrorCode));
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreachable.Outcome);
+        Assert.All(new[] { canceled, unknown, limited, refused, failed, timedOut, unreachable },
+            result => Assert.False(result.Value));
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenASubscriptionsItemsAreReplaced_ThenTheIdIsEscaped()
+    {
+        // Given
+        const string id = "sub fake/0001?status=active&x#y";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Patch, PaddleStub.SubscriptionPath(id), HttpStatusCode.OK,
+            PaddleStub.Subscription(id, s_item.PriceId, s_item.Quantity));
+
+        // When
+        var result = await stub.Client().ReplaceSubscriptionItemAsync(id, s_item, Token);
+
+        // Then: one path segment, and no query
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal(("/subscriptions/sub%20fake%2F0001%3Fstatus%3Dactive%26x%23y", ""),
+            (request.Path, request.Query));
     }
 
     [Theory]
