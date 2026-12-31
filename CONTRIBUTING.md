@@ -38,8 +38,8 @@ dotnet test src/ArturRios.Billing.Paddle.sln --filter "Category=Functional"
 The test project, `tests/ArturRios.Billing.Paddle.Tests.csproj`, mirrors the package's folders. Paddle's API is
 always a stub in the suite (`tests/Support/PaddleStub.cs`, on the conformance kit's programmable `HttpMessageHandler`):
 no test needs a key or the network. `tests/Conformance/PaddleFixture.cs` holds the capability declaration the kit
-checks the provider against, and `tests/Conformance/PaddleConformanceTests.cs` derives the kit's suites; each use
-case fills in what it adds. The [Testing Specification
+checks the provider against, and `tests/Conformance/PaddleConformanceTests.cs` derives the kit's seven provider
+suites. The [Testing Specification
 Document](./docs/requirements/Testing%20Specification%20Document.md) says how tests are written.
 
 CI runs the suite once, in the `coverage` check (`ci/coverage.sh`): every test, with coverage collected, and the

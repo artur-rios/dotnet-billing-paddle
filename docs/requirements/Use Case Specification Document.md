@@ -402,8 +402,8 @@ graph LR
 
 | ID | Condition | Outcome |
 | --- | --- | --- |
-| AF-01 | Paddle returns a price not in the map | It is left out. |
-| AF-02 | A returned price lacks an id, amount or currency | Unavailable. |
+| AF-01 | Paddle returns a price not in the map | It is left out, its amount and currency unread. |
+| AF-02 | A returned price lacks an id, or a price of the map lacks an amount or currency | Unavailable. |
 | AF-03 | Paddle refuses the API key | Rejected with Paddle's error code. |
 | AF-04 | Paddle fails, times out or cannot be reached on any page | Unavailable. |
 

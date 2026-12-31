@@ -6,11 +6,12 @@ namespace ArturRios.Billing.Paddle;
 /// </summary>
 /// <remarks>
 ///     <para>
-///         <see cref="PaddleBillingRegistration" /> registers it. Each operation comes with its use case (UC-02 to
-///         UC-10); until then it throws <see cref="NotSupportedException" />, naming the use case.
+///         <see cref="PaddleBillingRegistration" /> registers it, with every operation of the contract: checkouts,
+///         changes and cancellations of a subscription, the read of whether one is canceled, the customer portal,
+///         the prices, and the reading of a webhook.
 ///     </para>
 ///     <para>
-///         A built operation never throws for anything Paddle or the network does: it answers Rejected, with Paddle's
+///         An operation never throws for anything Paddle or the network does: it answers Rejected, with Paddle's
 ///         error code or one of <see cref="BillingErrorCodes" />, or Unavailable. Only the caller's own cancellation
 ///         token ends a call, with <see cref="OperationCanceledException" />.
 ///     </para>
@@ -466,9 +467,35 @@ public sealed class PaddleBillingProvider : IBillingProvider
         return Client.CreatePortalSessionAsync(customerId, subscriptionId, cancellationToken);
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    ///     Reads what every plan and cycle, and every one-off product, of the price map costs: Paddle is asked for
+    ///     the prices of the map's ids, page by page, and each price it lists is reported under the plan code and
+    ///     cycle, or the product code, its id maps to.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         A Paddle price has one <c>unit_price</c>, in one currency: each <see cref="Price" /> carries that one
+    ///         amount, in the currency's minor units. The amounts Paddle overrides a price with for a country are
+    ///         not reported. Paddle lists the prices that are active: one of the map that is archived, or that the
+    ///         account does not have, is not in the answer, which is still Ok.
+    ///     </para>
+    ///     <para>
+    ///         Nothing changes at Paddle, and the app may keep the prices for as long as it likes. A map of more
+    ///         than fifty ids is read with more than one request, fifty ids to each, and a request that is refused or
+    ///         fails is the whole read's answer.
+    ///     </para>
+    /// </remarks>
+    /// <param name="cancellationToken">The caller's token; cancelling it is the only way the call throws.</param>
+    /// <returns>
+    ///     Ok with the prices, in the order Paddle listed them, a one-off product's with no cycle; a price Paddle
+    ///     lists whose id the map does not hold is left out. Ok with none, Paddle not called, for a map that holds
+    ///     no price. Rejected with Paddle's error code when Paddle refuses, as it does an API key it does not take
+    ///     or one without the permission to read prices. Unavailable when Paddle fails, times out or cannot be
+    ///     reached, on any page, and when a listed price has no id or a price of the map has no amount that is a
+    ///     whole number of minor units, or no currency of three letters.
+    /// </returns>
     public Task<BillingResult<IReadOnlyList<Price>>> GetPricesAsync(CancellationToken cancellationToken) =>
-        throw new NotSupportedException("UC-10 reads prices.");
+        Client.GetPricesAsync(Options.Prices, cancellationToken);
 
     /// <summary>
     ///     Authenticates a webhook request of Paddle's and reads it into a neutral event, without acting on it. The

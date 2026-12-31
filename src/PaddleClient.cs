@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -28,18 +29,27 @@ internal sealed record PaddleCustomerMatch(string? CustomerId);
 /// <param name="Quantity">How many seats the item is for: at least one.</param>
 internal sealed record PaddleSubscriptionItem(string PriceId, int Quantity);
 
+/// <summary>One page of a listing of prices.</summary>
+/// <param name="Prices">The page's prices that the price map holds, in the order Paddle listed them.</param>
+/// <param name="After">
+///     The id of the page's last price, in the map or not, when Paddle says another page follows: the next page is
+///     asked for after it. Null on the last page.
+/// </param>
+internal sealed record PaddlePricePage(IReadOnlyList<Price> Prices, string? After);
+
 /// <summary>
 ///     Paddle's REST API: the calls billing makes, through the <see cref="HttpClient" /> the registration configures
-///     with the environment's address, the timeout and the API key as a bearer token. Each use case adds its calls.
+///     with the environment's address, the timeout and the API key as a bearer token.
 /// </summary>
 /// <remarks>
 ///     <para>
 ///         A 2xx with what the call asked for is Ok; a 4xx is Rejected with Paddle's <c>error.code</c>, when the body
 ///         gives one; a 5xx, a timeout, a network failure and a 2xx the call cannot read are Unavailable (FR-CL-01 –
 ///         FR-CL-06). The read of whether a subscription is canceled is the one call whose 4xx is Unavailable too
-///         (FR-SU-08). A call never throws for what Paddle or the network does: only the caller's own cancellation
-///         ends it with <see cref="OperationCanceledException" /> (FR-CL-07). No call is retried, and none carries
-///         an idempotency key, since Paddle's API takes none (FR-CL-13).
+///         (FR-SU-08). The read of the prices is the one made of several requests of the same kind: the first that
+///         is not Ok is its answer. A call never throws for what Paddle or the network does: only the caller's own
+///         cancellation ends it with <see cref="OperationCanceledException" /> (FR-CL-07). No call is retried, and
+///         none carries an idempotency key, since Paddle's API takes none (FR-CL-13).
 ///     </para>
 ///     <para>
 ///         A call that is not Ok is logged as a warning with its method, its path template, the HTTP status and
@@ -73,6 +83,16 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
 
     // The path a subscription is canceled at, as it is logged: never with the id.
     private const string SubscriptionCancelPath = "subscriptions/{id}/cancel";
+
+    // Where prices are listed. It is logged as it is, without its query: the ids a listing asks for and the id it
+    // asks the next page after.
+    private const string PricesPath = "prices";
+
+    /// <summary>
+    ///     How many prices a page of a listing is asked to hold, Paddle's own default, and the most ids one listing
+    ///     asks for: Paddle documents no limit to the ids of a filter, and an address has one.
+    /// </summary>
+    public const int PricesPerRequest = 50;
 
     /// <summary>
     ///     Paddle's word, in <c>effective_from</c>, for a cancellation that takes effect at once: the subscription is
@@ -366,6 +386,71 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
     }
 
     /// <summary>
+    ///     Reads the price of every id a price map holds (<c>GET /prices</c> filtered by <c>id</c>), page by page
+    ///     until Paddle says no other follows (FR-PR-01), and reports each under the plan code and cycle, or the
+    ///     one-off product code, the map holds its id for (FR-PR-02).
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         The ids are asked for in the map's order, <see cref="PricesPerRequest" /> to a listing, so a map of
+    ///         more ids is read with more than one listing. A page is followed by another only when its
+    ///         <c>meta.pagination.has_more</c> is true; the next is asked for with the same filter, after the id of
+    ///         the page's last price. The address Paddle gives for the next page is never asked for: the API key
+    ///         goes nowhere a response names.
+    ///     </para>
+    ///     <para>
+    ///         A listing filtered by ids holds no more prices than ids, so it ends within as many pages as it asks
+    ///         for ids, and one more that is empty. One that says yet another page follows, or says so on a page
+    ///         with no price to ask the next after, is not what was asked.
+    ///     </para>
+    /// </remarks>
+    /// <param name="prices">The price map: its ids are asked for, and it says what each listed price is.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with one <see cref="Price" /> for each listed price the map holds, in the order Paddle listed them,
+    ///     each with one amount: its <c>unit_price</c>'s <c>amount</c>, a whole number of minor units, in its
+    ///     <c>currency_code</c> (FR-PR-04); an amount Paddle overrides it with for a country is not reported. A
+    ///     listed price the map does not hold is left out, whatever else it holds (FR-PR-03), and a price of the map
+    ///     Paddle does not list, as one that is archived, is not in the answer. Ok with no price, and no call, for a
+    ///     map that holds none. Unavailable when a listed price has no id, or one of the map has no amount that is a
+    ///     string of digits or no currency of three letters (FR-PR-05). A page that is refused or fails is the whole
+    ///     read's answer: no price of the pages read before it is answered.
+    /// </returns>
+    public async Task<BillingResult<IReadOnlyList<Price>>> GetPricesAsync(PlanMap prices,
+        CancellationToken cancellationToken)
+    {
+        var listed = new List<Price>();
+
+        foreach (var ids in prices.ProviderIds.Chunk(PricesPerRequest))
+        {
+            var listing = $"{PricesPath}?id={string.Join(',', ids.Select(Uri.EscapeDataString))}" +
+                          $"&per_page={PricesPerRequest}";
+            string? after = null;
+            var pagesLeft = ids.Length + 1;
+
+            do
+            {
+                var mayGoOn = --pagesLeft > 0;
+                var page = await SendAsync(HttpMethod.Get,
+                    after is null ? listing : $"{listing}&after={Uri.EscapeDataString(after)}", PricesPath, null,
+                    root => ReadPrices(root, prices, mayGoOn), cancellationToken);
+
+                if (page.Outcome != BillingOutcomes.Ok)
+                {
+                    return page.Outcome == BillingOutcomes.Rejected
+                        ? BillingResult<IReadOnlyList<Price>>.Rejected(page.ErrorCode)
+                        : BillingResult<IReadOnlyList<Price>>.Unavailable();
+                }
+
+                listed.AddRange(page.Value!.Prices);
+                after = page.Value.After;
+            } while (after is not null);
+        }
+
+        return BillingResult<IReadOnlyList<Price>>.Ok(listed);
+    }
+
+    /// <summary>
     ///     Whether an id, escaped, is one segment of a path, so that a request for it goes to the one resource it
     ///     names. An empty id leaves the path at its collection; <c>.</c> and <c>..</c>, which escaping leaves as they
     ///     are, are resolved away before a request is sent, to the collection and to what is above it.
@@ -415,6 +500,60 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
         Member(root, "data") is { } subscription && FirstItem(subscription) is { } item &&
         Text(item, "price", "id") is { Length: > 0 } priceId && Quantity(item) is { } quantity
             ? new PaddleSubscriptionItem(priceId, quantity)
+            : null;
+
+    // One page of a listing of prices: each price the map holds, as the contract reports it, and the id to ask the
+    // next page after when Paddle says one follows. A price the map does not hold is left out unread; one without an
+    // id cannot be told from a price of the map, and one of the map without its amount or its currency cannot be
+    // reported: neither is passed over. Nor is a page that says another follows when it has no price to ask it
+    // after, or when the listing may not go on.
+    private static PaddlePricePage? ReadPrices(JsonElement root, PlanMap map, bool mayGoOn)
+    {
+        if (Member(root, "data") is not { ValueKind: JsonValueKind.Array } listed)
+        {
+            return null;
+        }
+
+        var prices = new List<Price>();
+        string? last = null;
+
+        foreach (var price in listed.EnumerateArray())
+        {
+            if (Text(price, "id") is not { Length: > 0 } id)
+            {
+                return null;
+            }
+
+            last = id;
+
+            if (map.Find(id) is not { } entry)
+            {
+                continue;
+            }
+
+            if (UnitPrice(price) is not { } amount)
+            {
+                return null;
+            }
+
+            prices.Add(new Price(entry.Code, entry.Cycle, [amount]));
+        }
+
+        if (Member(root, "meta", "pagination", "has_more") is not { ValueKind: JsonValueKind.True })
+        {
+            return new PaddlePricePage(prices, null);
+        }
+
+        return mayGoOn && last is not null ? new PaddlePricePage(prices, last) : null;
+    }
+
+    // A price's own amount: Paddle writes a whole number of minor units as a string of digits, and the currency as
+    // three letters. Null for anything else: an amount is never rounded, nor a currency guessed.
+    private static PriceAmount? UnitPrice(JsonElement price) =>
+        long.TryParse(Text(price, "unit_price", "amount"), NumberStyles.None, CultureInfo.InvariantCulture,
+            out var amount) &&
+        Text(price, "unit_price", "currency_code") is { Length: 3 } currency && currency.All(char.IsAsciiLetter)
+            ? new PriceAmount(amount, currency)
             : null;
 
     // The result of a change that reads nothing back: true when Paddle answered that it made it.

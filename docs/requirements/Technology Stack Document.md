@@ -46,7 +46,7 @@ when the foundation issue adds the package, and written here then.
 
 | Package | Version | Used by | Role |
 | --- | --- | --- | --- |
-| **ArturRios.Billing** | `0.3.0` | The package | The contract: `IBillingProvider`, the neutral records and enums, `CheckoutRequestValidator`, `ReferenceProof`, `PrefixedSettings`, `PlanMap`, `CouponMap`, `SignatureComparison`, `WebhookHeaders` and `BillingErrorCodes`. |
+| **ArturRios.Billing** | `0.4.0` | The package | The contract: `IBillingProvider`, the neutral records and enums, `CheckoutRequestValidator`, `ReferenceProof`, `PrefixedSettings`, `PlanMap`, `CouponMap`, `SignatureComparison`, `WebhookHeaders` and `BillingErrorCodes`. |
 | **ArturRios.Billing.Testing** | `0.5.0` | The test project only | The conformance kit the provider runs. |
 
 ### 3.2 Third-party
@@ -86,11 +86,11 @@ None. The package's only outward dependency is Paddle Billing's REST API, reache
 
 | Concern | Technology | Version | How it is used |
 | --- | --- | --- | --- |
-| Result model | `BillingResult<T>` from ArturRios.Billing | `0.3.0` | Every operation answers Ok, Rejected or Unavailable; nothing throws for Paddle's answers. |
+| Result model | `BillingResult<T>` from ArturRios.Billing | `0.4.0` | Every operation answers Ok, Rejected or Unavailable; nothing throws for Paddle's answers. |
 | Logging | Microsoft.Extensions.Logging.Abstractions | see §3.2 | Warnings with the method, a templated path, the status and Paddle's error code; never ids, keys, secrets or bodies. |
 | Authentication to Paddle | Bearer API key | — | The `Authorization` header of every call. |
 | Webhook authentication | HMAC-SHA256 from the .NET shared framework | see §3.2 | The `Paddle-Signature` check, compared in constant time through `SignatureComparison`. |
-| Reference proof | `ReferenceProof` from ArturRios.Billing | `0.3.0` | Signs the reference into `custom_data` and verifies it in events. |
+| Reference proof | `ReferenceProof` from ArturRios.Billing | `0.4.0` | Signs the reference into `custom_data` and verifies it in events. |
 | Configuration | A `Func<string, string?>` reader under an app-chosen prefix, or a `PaddleOptions` object | — | Read once at registration; a wrong setting fails start-up. |
 
 ---
@@ -121,7 +121,7 @@ canonical list of the tools and versions.
 | Platform | .NET (`net10.0`) | `10` |
 | SDK | .NET SDK | `10.0.405` |
 | Language | C# | `latest` |
-| First-party | ArturRios.Billing | `0.3.0` |
+| First-party | ArturRios.Billing | `0.4.0` |
 | First-party | ArturRios.Billing.Testing | `0.5.0` |
 | Third-party | Microsoft.Extensions.Http | `10.0.16` |
 | Third-party | Microsoft.Extensions.DependencyInjection.Abstractions | `10.0.16` |

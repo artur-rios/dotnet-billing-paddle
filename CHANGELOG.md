@@ -124,6 +124,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   error code; a failure, a timeout, an unreachable Paddle and an answer without an overview address that is an
   absolute web address are Unavailable. A customer id that is empty, `.` or `..` names no customer and is Rejected
   with no code before Paddle is called.
+- Reading prices (UC-10, #12): `GetPricesAsync` asks Paddle for the prices of every id in the price map
+  (`GET /prices` filtered by `id`), following Paddle's pages until none is left, and answers a `Price` for each one
+  Paddle lists: under the plan code and cycle, or the one-off product code, its id maps to, a product's with no
+  cycle, with one amount, the `unit_price`'s whole number of minor units in its currency. The amounts Paddle
+  overrides a price with for a country are not reported, and a price of the map Paddle does not list, as one that
+  is archived, is not in the answer. A listed price whose id the map does not hold is left out without being read;
+  a listed price without an id, and a price of the map without an amount that is a string of digits or a currency
+  of three letters, make the whole read Unavailable. An API key Paddle refuses is Rejected with Paddle's error
+  code; a failure, a timeout and an unreachable Paddle, on any page, are Unavailable, and no price of the pages
+  read before is answered. A map of more than fifty ids is read with more than one request, fifty ids to each, and
+  a map that holds no price is answered Ok with none, without calling Paddle. The next page is asked for after the
+  last price of the one before; the address Paddle gives for it is never requested. The package now needs
+  `ArturRios.Billing` 0.4.0, whose `PlanMap` lists its provider ids. With this last use case every operation of
+  `IBillingProvider` is built, and the test project derives all seven of the conformance kit's provider suites.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.

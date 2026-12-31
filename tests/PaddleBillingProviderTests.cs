@@ -1,7 +1,10 @@
 using System.Net;
 using System.Text.Json;
+using System.Web;
 using ArturRios.Billing.Paddle.Tests.Support;
 using ArturRios.Billing.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Billing.Paddle.Tests;
 
@@ -20,7 +23,9 @@ namespace ArturRios.Billing.Paddle.Tests;
 ///     FR-SU-10). UC-08: the app asks whether a subscription is canceled, which Paddle's status for it alone
 ///     answers, and nothing that keeps it from being read (FR-SU-07 – FR-SU-09). UC-09: the app opens the customer
 ///     portal, a session Paddle creates for the customer and, when the app names one, a subscription, of which
-///     the general overview address is answered (FR-PT-01, FR-PT-02).
+///     the general overview address is answered (FR-PT-01, FR-PT-02). UC-10: the app reads its prices, which Paddle
+///     lists for the ids of the price map, page by page, each reported under the plan code and cycle, or the product
+///     code, its id maps to, with the one amount of its <c>unit_price</c> (FR-PR-01 – FR-PR-05).
 /// </summary>
 [Trait("Category", "Unit")]
 public sealed class PaddleBillingProviderTests
@@ -153,6 +158,23 @@ public sealed class PaddleBillingProviderTests
     private static Task<BillingResult<Uri>> OpenPortalAsync(PaddleStub stub, string customerId = CustomerId,
         string? subscriptionId = null) =>
         stub.Provider().CreatePortalSessionAsync(customerId, subscriptionId, Token);
+
+    // A stub whose next GET /prices lists the prices given, on one page, the last.
+    private static PaddleStub Listing(params Dictionary<string, object?>[] prices)
+    {
+        var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, PaddleStub.PricePage(prices));
+
+        return stub;
+    }
+
+    // A price as the contract reports it: a code, a plan's cycle, and the one amount of a Paddle price.
+    private static Price Priced(string code, BillingCycles? cycle, long amount, string currency = "USD") =>
+        new(code, cycle, [new PriceAmount(amount, currency)]);
+
+    // The ids a listing of prices asks for, in the order its filter names them.
+    private static string[] IdsAsked(RecordedRequest request) =>
+        HttpUtility.ParseQueryString(request.Query)["id"]!.Split(',');
 
     // A request sent to the stub itself, as Paddle's API would receive it, and the body the stub answers: for what
     // the stub does with a request the provider never makes, and for an answer the provider does not read.
@@ -5042,16 +5064,523 @@ public sealed class PaddleBillingProviderTests
         Assert.Equal(BillingOutcomes.Ok, result.Outcome);
     }
 
+    [Fact]
+    public async Task GivenThePriceMap_WhenTheAppReadsThePrices_ThenEachIsAnsweredUnderItsPlanAndCycleOrItsProduct()
+    {
+        // Given: Paddle lists the price of every id the settings map
+        using var stub = Listing(
+            PaddleStub.PriceEntity(PaddleSettings.Ebook, "1900", "EUR", null),
+            PaddleStub.PriceEntity(PaddleSettings.ScaleYearly, "990000", interval: "year"),
+            PaddleStub.PriceEntity(PaddleSettings.ScaleMonthly, "99000"),
+            PaddleStub.PriceEntity(PaddleSettings.GrowthYearly, "490000", interval: "year"),
+            PaddleStub.PriceEntity(PaddleSettings.GrowthMonthly, "49000"),
+            PaddleStub.PriceEntity(PaddleSettings.StarterYearly, "29000", interval: "year"),
+            PaddleStub.PriceEntity(PaddleSettings.StarterMonthly));
+
+        // When
+        var result = await stub.Provider().GetPricesAsync(Token);
+
+        // Then (UC-10, FR-PR-02, FR-PR-04): a price for every plan and cycle and for the one-off product, which has
+        // no cycle, each with one amount in minor units and its currency
+        Assert.Equal((BillingOutcomes.Ok, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal(
+            new[]
+            {
+                Priced("ebook", null, 1900, "EUR"), Priced("scale", BillingCycles.Yearly, 990000),
+                Priced("scale", BillingCycles.Monthly, 99000), Priced("growth", BillingCycles.Yearly, 490000),
+                Priced("growth", BillingCycles.Monthly, 49000), Priced("starter", BillingCycles.Yearly, 29000),
+                Priced("starter", BillingCycles.Monthly, 2900)
+            }, result.Value);
+
+        // And (FR-PR-01): one listing, filtered by the seven ids of the map and no other
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Get, PaddleStub.PricesPath, null), (request.Method, request.Path, request.Body));
+        Assert.Equal(
+            new[]
+            {
+                PaddleSettings.StarterMonthly, PaddleSettings.StarterYearly, PaddleSettings.GrowthMonthly,
+                PaddleSettings.GrowthYearly, PaddleSettings.ScaleMonthly, PaddleSettings.ScaleYearly,
+                PaddleSettings.Ebook
+            }, IdsAsked(request));
+        Assert.Equal($"Bearer {PaddleSettings.ApiKey}", request.Headers["Authorization"]);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAnotherPriceMap_WhenTheAppReadsThePrices_ThenItIsThatMapsIdsPaddleIsAskedFor()
+    {
+        // Given: an app that sells one plan and one product
+        var settings = PaddleSettings.Valid();
+        settings[PaddleSettings.PriceIdsName] = "Team:pri_fake_team_monthly:pri_fake_team_yearly,Guide:pri_fake_guide";
+        using var stub = Listing(
+            PaddleStub.PriceEntity("pri_fake_guide", "500", "GBP", null),
+            PaddleStub.PriceEntity("pri_fake_team_yearly", "120000", "GBP", "year"),
+            PaddleStub.PriceEntity("pri_fake_team_monthly", "12000", "GBP"));
+
+        // When
+        var result = await stub.Provider(settings).GetPricesAsync(Token);
+
+        // Then: under the app's codes, as the map holds them
+        Assert.Equal(
+            new[]
+            {
+                Priced("guide", null, 500, "GBP"), Priced("team", BillingCycles.Yearly, 120000, "GBP"),
+                Priced("team", BillingCycles.Monthly, 12000, "GBP")
+            }, result.Value);
+        Assert.Equal(new[] { "pri_fake_team_monthly", "pri_fake_team_yearly", "pri_fake_guide" },
+            IdsAsked(Assert.Single(stub.Requests)));
+    }
+
+    [Fact]
+    public async Task GivenPricesOverTwoPages_WhenTheAppReadsThem_ThenBothPagesAreReadAndAnsweredAsOneList()
+    {
+        // Given: Paddle answers the listing in two pages
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, PaddleStub.PricePage(
+        [
+            PaddleStub.PriceEntity(PaddleSettings.Ebook, interval: null),
+            PaddleStub.PriceEntity(PaddleSettings.GrowthMonthly, "49000")
+        ], true));
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, PaddleStub.PricePage(
+            [PaddleStub.PriceEntity(PaddleSettings.StarterMonthly)]));
+
+        // When
+        var result = await stub.Provider().GetPricesAsync(Token);
+
+        // Then (UC-10 step 2, FR-PR-01): page by page, the second asked for after the last price of the first
+        Assert.Equal(
+            new[]
+            {
+                Priced("ebook", null, 2900), Priced("growth", BillingCycles.Monthly, 49000),
+                Priced("starter", BillingCycles.Monthly, 2900)
+            }, result.Value);
+        Assert.Equal(2, stub.Requests.Count);
+        Assert.DoesNotContain("after=", stub.Requests[0].Query);
+        Assert.EndsWith($"&after={PaddleSettings.GrowthMonthly}", stub.Requests[1].Query);
+        Assert.Equal(IdsAsked(stub.Requests[0]), IdsAsked(stub.Requests[1]));
+    }
+
+    [Fact]
+    public async Task GivenPaddleListsAPriceThatIsNotInTheMap_WhenTheAppReadsThePrices_ThenItIsLeftOut()
+    {
+        // Given: the growth plan's two prices, and one the settings do not map
+        using var stub = Listing(
+            PaddleStub.PriceEntity(PaddleSettings.GrowthMonthly, "4900"),
+            PaddleStub.PriceEntity(PaddleSettings.GrowthYearly, "49000", interval: "year"),
+            PaddleStub.PriceEntity("pri_fake_not_ours", "1"));
+
+        // When
+        var result = await stub.Provider().GetPricesAsync(Token);
+
+        // Then (UC-10 AF-01, FR-PR-03): the two of the map, and no price under a code that is a guess
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(
+            new[] { Priced("growth", BillingCycles.Monthly, 4900), Priced("growth", BillingCycles.Yearly, 49000) },
+            result.Value);
+    }
+
     [Theory]
-    [InlineData(ProviderOperations.GetPrices, "UC-10")]
-    public void GivenAnOperationOfALaterUseCase_WhenTheKitQueuesAnAnswer_ThenTheStubNamesTheUseCase(
-        ProviderOperations operation, string useCase)
+    [InlineData("{\"unit_price\":{\"amount\":\"2900\",\"currency_code\":\"USD\"}}")]
+    [InlineData("{\"id\":\"pri_fake_starter_monthly\",\"unit_price\":{\"currency_code\":\"USD\"}}")]
+    [InlineData("{\"id\":\"pri_fake_starter_monthly\",\"unit_price\":{\"amount\":\"2900\"}}")]
+    [InlineData("{\"id\":\"pri_fake_starter_monthly\"}")]
+    public async Task GivenAListedPriceWithoutAnIdAnAmountOrACurrency_WhenTheAppReadsThePrices_ThenItIsUnavailable(
+        string price)
+    {
+        // Given: a price that reads, and one that lacks its id, its amount or its currency
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK,
+            "{\"data\":[{\"id\":\"pri_fake_ebook\",\"unit_price\":{\"amount\":\"1900\",\"currency_code\":\"USD\"}}," +
+            $"{price}]}}");
+
+        // When
+        var result = await stub.Provider().GetPricesAsync(Token);
+
+        // Then (UC-10 AF-02, FR-PR-05): no list short of a price, and it is logged by the path alone
+        Assert.Equal((BillingOutcomes.Unavailable, null, null), (result.Outcome, result.ErrorCode, result.Value));
+        Assert.Equal("Paddle answered GET /prices with 200, but not what was asked",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, "authentication_malformed")]
+    [InlineData(HttpStatusCode.Forbidden, "forbidden")]
+    [InlineData(HttpStatusCode.Forbidden, "invalid_token")]
+    public async Task GivenPaddleRefusesTheApiKey_WhenTheAppReadsThePrices_ThenItIsRejectedWithPaddlesCode(
+        HttpStatusCode status, string code)
+    {
+        // Given: a key Paddle does not take, or one without the permission to read prices
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, status, PaddleStub.Error(code, "authentication"));
+
+        // When
+        var result = await stub.Provider().GetPricesAsync(Token);
+
+        // Then (UC-10 AF-03, FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, code, null), (result.Outcome, result.ErrorCode, result.Value));
+        Assert.Single(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenARefusalWithoutAnErrorCode_WhenTheAppReadsThePrices_ThenItIsRejectedWithNoCode()
     {
         // Given
         using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.BadRequest, "Bad Request",
+            "text/plain");
+
+        // When
+        var result = await stub.Provider().GetPricesAsync(Token);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, null), (result.Outcome, result.ErrorCode));
+    }
+
+    [Fact]
+    public async Task GivenPaddleFailsTimesOutOrCannotBeReached_WhenTheAppReadsThePrices_ThenItIsUnavailable()
+    {
+        // Given: each on the listing's one request
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.InternalServerError,
+            PaddleStub.Error("internal_error", "api_error"));
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Get, PaddleStub.PricesPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Get, PaddleStub.PricesPath);
+
+        // When
+        var results = new[]
+        {
+            await failing.Provider().GetPricesAsync(Token), await timingOut.Provider().GetPricesAsync(Token),
+            await unreachable.Provider().GetPricesAsync(Token)
+        };
+
+        // Then (UC-10 AF-04, FR-CL-03 – FR-CL-05, FR-CL-07): nothing thrown, and each logged by the path alone
+        Assert.All(results, result =>
+            Assert.Equal((BillingOutcomes.Unavailable, null, null), (result.Outcome, result.ErrorCode, result.Value)));
+        Assert.Equal("Paddle failed GET /prices with 500", Assert.Single(failing.Logs.Lines).Message);
+        Assert.Equal("Paddle timed out on GET /prices", Assert.Single(timingOut.Logs.Lines).Message);
+        Assert.Equal("Paddle was unreachable on GET /prices", Assert.Single(unreachable.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenPaddleFailsOnALaterPage_WhenTheAppReadsThePrices_ThenItIsUnavailableWithNoPriceAnswered()
+    {
+        // Given: a first page that reads, and a second that Paddle fails
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK,
+            PaddleStub.PricePage([PaddleStub.PriceEntity(PaddleSettings.Ebook, interval: null)], true));
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.ServiceUnavailable);
+
+        // When
+        var result = await stub.Provider().GetPricesAsync(Token);
+
+        // Then (UC-10 AF-04: on any page)
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.Value));
+        Assert.Equal(2, stub.Requests.Count);
+        Assert.Equal("Paddle failed GET /prices with 503", Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenAPriceMapWithNoEntry_WhenTheAppReadsThePrices_ThenItIsOkWithNoneAndPaddleIsNotCalled()
+    {
+        // Given: options an app built itself around a map that holds nothing, which registration accepts
+        using var stub = PaddleStub.Start();
+        var services = new ServiceCollection();
+        services.AddLogging(logging => logging.AddProvider(stub.Logs));
+        services.AddPaddleBilling(PaddleSettings.Options(priceIds: ""));
+        services.AddHttpClient(PaddleBillingRegistration.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => stub.Transport);
+        await using var built = services.BuildServiceProvider();
+
+        // When
+        var result = await built.GetRequiredService<IBillingProvider>().GetPricesAsync(Token);
+
+        // Then: no price to read, and never a listing of every price of the account
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Empty(result.Value!);
+        Assert.Empty(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenTheCallersTokenIsCanceled_WhenTheAppReadsThePrices_ThenTheCancellationIsTheCallers()
+    {
+        // Given: the one way a call throws
+        using var stub = Listing(PaddleStub.PriceEntity(PaddleSettings.Ebook, interval: null));
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
 
         // Then
-        var refusal = Assert.Throws<NotSupportedException>(() => stub.Answer(operation, StubAnswer.Ok()));
-        Assert.StartsWith(useCase, refusal.Message);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stub.Provider().GetPricesAsync(canceled.Token));
+    }
+
+    [Fact]
+    public async Task GivenAnOkAnswerTheKitQueues_WhenThePricesAreRead_ThenTheStubListsAPriceForEveryIdOfTheMap()
+    {
+        // Given: the stub as the conformance kit programs it: the next read of the prices lists them
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.GetPrices, StubAnswer.Ok());
+
+        // When
+        var result = await provider.GetPricesAsync(Token);
+
+        // Then: one price for each plan and cycle and for the product of the map the provider was registered with,
+        // each with an amount in the one currency the fixture declares, as the kit's price checks ask
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(
+            new[]
+            {
+                Priced("starter", BillingCycles.Monthly, 2900), Priced("starter", BillingCycles.Yearly, 2900),
+                Priced("growth", BillingCycles.Monthly, 2900), Priced("growth", BillingCycles.Yearly, 2900),
+                Priced("scale", BillingCycles.Monthly, 2900), Priced("scale", BillingCycles.Yearly, 2900),
+                Priced("ebook", null, 2900)
+            }, result.Value);
+        Assert.Equal((PaddleStub.PriceMinorUnits, PaddleStub.PriceCurrency), ("2900", "USD"));
+
+        // And: the request is one call of the operation, with nothing of a checkout's, and the answer is used up
+        Assert.Equal(new StubCall(ProviderOperations.GetPrices), Assert.Single(stub.Calls));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+        Assert.Empty(stub.Logs.Lines);
+
+        var again = await provider.GetPricesAsync(Token);
+
+        Assert.Equal(BillingOutcomes.Unavailable, again.Outcome);
+        Assert.Single(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnOkAnswerTheKitQueuesForThePrices_WhenTheStubAnswersIt_ThenItIsAPageOfPricesInPaddlesForm()
+    {
+        // Given: a listing as Paddle's API takes it, sent to the stub itself to see the whole of its answer, of
+        // which the provider reads each price's id and unit_price, and whether another page follows
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.GetPrices, StubAnswer.Ok());
+
+        // When: for two prices of the map and one the stub's account does not have
+        var answer = await GetFromAsync(stub,
+            $"/prices?id={PaddleSettings.StarterYearly},pri_fake_unknown,{PaddleSettings.Ebook}&per_page=50");
+
+        // Then: the prices asked for that the map holds, in the map's order, as Paddle writes a price
+        using var page = JsonDocument.Parse(answer);
+        var listed = page.RootElement.GetProperty("data").EnumerateArray().ToList();
+        Assert.Equal(new[] { PaddleSettings.StarterYearly, PaddleSettings.Ebook },
+            listed.Select(price => price.GetProperty("id").GetString()));
+        Assert.All(listed, price =>
+        {
+            var unit = price.GetProperty("unit_price");
+            Assert.Equal(("2900", "USD"),
+                (unit.GetProperty("amount").GetString(), unit.GetProperty("currency_code").GetString()));
+            Assert.Equal("active", price.GetProperty("status").GetString());
+            Assert.Equal(JsonValueKind.Array, price.GetProperty("unit_price_overrides").ValueKind);
+        });
+
+        // And: a plan's price with its billing cycle, a one-off product's with none
+        Assert.Equal("year", listed[0].GetProperty("billing_cycle").GetProperty("interval").GetString());
+        Assert.Equal(JsonValueKind.Null, listed[1].GetProperty("billing_cycle").ValueKind);
+
+        // And: the last page, with the address Paddle writes for a next one all the same
+        var pagination = page.RootElement.GetProperty("meta").GetProperty("pagination");
+        Assert.False(pagination.GetProperty("has_more").GetBoolean());
+        Assert.Equal($"https://sandbox-api.paddle.com/prices?after={PaddleSettings.Ebook}",
+            pagination.GetProperty("next").GetString());
+    }
+
+    [Fact]
+    public async Task GivenAnOkAnswerTheKitQueuesForThePrices_WhenAListingNamesNoId_ThenTheStubListsEveryPrice()
+    {
+        // Given: a request the provider never makes, sent to the stub itself
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.GetPrices, StubAnswer.Ok());
+
+        // When
+        var answer = await GetFromAsync(stub, PaddleStub.PricesPath);
+
+        // Then: Paddle's answer to a listing without a filter, every price of the account, which uses the answer up
+        using var page = JsonDocument.Parse(answer);
+        Assert.Equal(7, page.RootElement.GetProperty("data").GetArrayLength());
+        Assert.Equal(new StubCall(ProviderOperations.GetPrices), Assert.Single(stub.Calls));
+
+        await GetFromAsync(stub, PaddleStub.PricesPath);
+
+        Assert.Single(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAMapOfMoreIdsThanOneRequestAsksFor_WhenTheKitsOkAnswerServesIt_ThenItServesEveryRequest()
+    {
+        // Given: a map of fifty-two ids, which the provider reads with two requests, and one Ok answer of the kit's
+        var settings = PaddleSettings.Valid();
+        settings[PaddleSettings.PriceIdsName] = string.Join(',', Enumerable.Range(1, 26).Select(plan =>
+            $"plan{plan:D2}:pri_fake_plan{plan:D2}_monthly:pri_fake_plan{plan:D2}_yearly"));
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider(settings);
+        stub.Answer(ProviderOperations.GetPrices, StubAnswer.Ok());
+
+        // When
+        var result = await provider.GetPricesAsync(Token);
+
+        // Then: the answer serves every request the package makes to read its prices, and is used up by the last
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(52, result.Value!.Count);
+        Assert.Equal(new[] { 50, 2 }, stub.Requests.Select(request => IdsAsked(request).Length));
+        Assert.Equal(2, stub.Calls.Count);
+        Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.GetPrices), call));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+
+        var again = await provider.GetPricesAsync(Token);
+
+        Assert.Equal(BillingOutcomes.Unavailable, again.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenEachFailureTheKitQueues_WhenThePricesAreRead_ThenTheReadFailsInPaddlesForm()
+    {
+        // Given: the kit's neutral answers, each used up by the first request a read of the prices makes
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        StubAnswer[] answers =
+        [
+            StubAnswer.ClientError("kit_refused"), StubAnswer.ServerError(), StubAnswer.Timeout(),
+            StubAnswer.NetworkFailure(), StubAnswer.NotWhatWasAsked()
+        ];
+        var results = new List<BillingResult<IReadOnlyList<Price>>>();
+
+        // When
+        foreach (var answer in answers)
+        {
+            stub.Answer(ProviderOperations.GetPrices, answer);
+            results.Add(await provider.GetPricesAsync(Token));
+        }
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused"), (results[0].Outcome, results[0].ErrorCode));
+        Assert.All(results.Skip(1), result => Assert.Equal(BillingOutcomes.Unavailable, result.Outcome));
+        Assert.All(results, result => Assert.Null(result.Value));
+        Assert.Equal(5, stub.Calls.Count);
+        Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.GetPrices), call));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+
+        // And: an Ok answer queued after them serves a whole read of its own
+        stub.Answer(ProviderOperations.GetPrices, StubAnswer.Ok());
+
+        Assert.Equal(7, (await provider.GetPricesAsync(Token)).Value!.Count);
+    }
+
+    [Fact]
+    public async Task GivenAnswersQueuedForThePricesAndForACheckoutWithAnEmail_WhenEachIsCalled_ThenEachGetsItsOwn()
+    {
+        // Given: a checkout with an email reads the list of customers, and a read of the prices the list of prices:
+        // each is told by its path
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.GetPrices, StubAnswer.ClientError("kit_refused_prices"));
+        stub.Answer(ProviderOperations.CreateCheckout, StubAnswer.Ok());
+        stub.Answer(ProviderOperations.CreatePortalSession, StubAnswer.Ok());
+
+        // When
+        var checkout = await provider.CreateCheckoutAsync(Plan(email: Email), Key, Token);
+        var portal = await provider.CreatePortalSessionAsync("ctm_fake_kit_0001", null, Token);
+        var prices = await provider.GetPricesAsync(Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, checkout.Outcome);
+        Assert.Equal(BillingOutcomes.Ok, portal.Outcome);
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused_prices"), (prices.Outcome, prices.ErrorCode));
+        Assert.Equal(
+            new[]
+            {
+                ProviderOperations.CreateCheckout, ProviderOperations.CreateCheckout,
+                ProviderOperations.CreateCheckout, ProviderOperations.CreatePortalSession,
+                ProviderOperations.GetPrices
+            }, stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenNoAnswerQueued_WhenThePricesAreReadOverTheHandlersOwnAnswers_ThenItsCallsAreRecorded()
+    {
+        // Given: a test that programs Paddle's answers itself, as the package's own tests do, in two pages
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK,
+            PaddleStub.PricePage([PaddleStub.PriceEntity(PaddleSettings.Ebook, interval: null)], true));
+        stub.Handler.Answer(HttpMethod.Get, PaddleStub.PricesPath, HttpStatusCode.OK, PaddleStub.PricePage([]));
+
+        // When
+        await stub.Provider().GetPricesAsync(Token);
+
+        // Then: the request's path alone says it is a read of the prices, so each page's call is recorded
+        Assert.Equal(2, stub.Calls.Count);
+        Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.GetPrices), call));
+    }
+
+    [Theory]
+    [InlineData("POST", "/prices")]
+    [InlineData("PATCH", "/prices")]
+    [InlineData("GET", "/prices/pri_fake_starter_monthly")]
+    [InlineData("GET", "/prices/")]
+    [InlineData("GET", "/products")]
+    [InlineData("GET", "/customers/prices")]
+    public async Task GivenARequestThatOnlyResemblesAListingOfPrices_WhenTheStubReceivesIt_ThenNoCallIsRecorded(
+        string method, string path)
+    {
+        // Given: requests the provider never makes, sent to the stub itself while an answer for the prices waits
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.GetPrices, StubAnswer.Ok());
+
+        // When
+        await SendToAsync(stub, new HttpMethod(method), path, method == "GET" ? null : new StringContent("{}"));
+
+        // Then: no call of any operation, and the answer still waits for the listing
+        Assert.Empty(stub.Calls);
+        Assert.Single(stub.Handler.UnmatchedRequests);
+
+        var result = await stub.Provider().GetPricesAsync(Token);
+
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+    }
+
+    [Fact]
+    public async Task GivenEveryOperationOfTheKit_WhenAnAnswerIsQueuedForEach_ThenTheStubRoutesEveryOneOfThem()
+    {
+        // Given: every operation the kit knows, none of which is left without a route
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        var calls = new Dictionary<ProviderOperations, Func<Task<BillingOutcomes>>>
+        {
+            [ProviderOperations.CreateCheckout] = async () =>
+                (await provider.CreateCheckoutAsync(Plan(), Key, Token)).Outcome,
+            [ProviderOperations.GetCheckoutState] = async () =>
+                (await provider.GetCheckoutStateAsync(TransactionId, Token)).Outcome,
+            [ProviderOperations.CancelCheckout] = async () =>
+                (await provider.CancelCheckoutAsync(TransactionId, CancelKey, Token)).Outcome,
+            [ProviderOperations.ChangePlan] = async () =>
+                (await provider.ChangePlanAsync(SubscriptionId, "growth", BillingCycles.Yearly, PlanKey, Token))
+                .Outcome,
+            [ProviderOperations.ChangeQuantity] = async () =>
+                (await provider.ChangeQuantityAsync(SubscriptionId, 5, QuantityKey, Token)).Outcome,
+            [ProviderOperations.CancelSubscription] = async () =>
+                (await provider.CancelSubscriptionAsync(SubscriptionId, SubscriptionCancellationTimings.Immediately,
+                    SubscriptionCancelKey, Token)).Outcome,
+            [ProviderOperations.GetSubscriptionState] = async () =>
+                (await provider.GetSubscriptionStateAsync(SubscriptionId, Token)).Outcome,
+            [ProviderOperations.CreatePortalSession] = async () =>
+                (await provider.CreatePortalSessionAsync(CustomerId, null, Token)).Outcome,
+            [ProviderOperations.GetPrices] = async () => (await provider.GetPricesAsync(Token)).Outcome
+        };
+        var operations = Enum.GetValues<ProviderOperations>();
+        var outcomes = new List<BillingOutcomes>();
+
+        // When: as the kit does, an answer is queued for an operation just before it is called
+        foreach (var operation in operations)
+        {
+            stub.Answer(operation, StubAnswer.ServerError());
+            outcomes.Add(await calls[operation]());
+        }
+
+        // Then: each got its answer, on the one request it made before it failed, recorded under its operation
+        Assert.All(outcomes, outcome => Assert.Equal(BillingOutcomes.Unavailable, outcome));
+        Assert.Equal(operations, stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
     }
 }
