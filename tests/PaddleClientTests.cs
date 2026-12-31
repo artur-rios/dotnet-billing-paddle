@@ -29,6 +29,8 @@ public sealed class PaddleClientTests
 
     private static readonly string s_subscriptionCancelPath = PaddleStub.SubscriptionCancelPath(SubscriptionId);
 
+    private static readonly string s_portalPath = PaddleStub.PortalSessionsPath(CustomerId);
+
     // The item a plan change replaces a subscription's with.
     private static readonly PaddleSubscriptionItem s_item = new(PaddleSettings.GrowthYearly, 3);
 
@@ -1264,6 +1266,194 @@ public sealed class PaddleClientTests
         Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.NotCanceled), (result.Outcome, result.Value));
         var request = Assert.Single(stub.Requests);
         Assert.Equal(("/subscriptions/sub%20fake%2F0001%3Fstatus%3Dcanceled%26x%23y", ""),
+            (request.Path, request.Query));
+    }
+
+    [Fact]
+    public async Task GivenACustomer_WhenAPortalSessionIsCreated_ThenItIsPostedAndItsOverviewAddressIsAnswered()
+    {
+        // Given: Paddle answers the session it created
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created,
+            PaddleStub.PortalSession(CustomerId));
+
+        // When: for the customer alone
+        var result = await stub.Client().CreatePortalSessionAsync(CustomerId, null, Token);
+
+        // Then (FR-PT-02, FR-CL-01): the general overview address, as Paddle wrote it
+        Assert.Equal((BillingOutcomes.Ok, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal(new Uri(PaddleStub.PortalOverviewUrl), result.Value);
+        Assert.Equal(PaddleStub.PortalOverviewUrl, result.Value!.OriginalString);
+
+        // And (FR-PT-01): one POST /customers/{id}/portal-sessions, with the key and an empty object for a body
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Post, s_portalPath, ""), (request.Method, request.Path, request.Query));
+        Assert.Equal("/customers/ctm_fake_0001/portal-sessions", request.Path);
+        Assert.StartsWith("application/json", request.Headers["Content-Type"]);
+        Assert.Equal($"Bearer {PaddleSettings.ApiKey}", request.Headers["Authorization"]);
+        Assert.Equal("{}", request.Body);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenASubscription_WhenAPortalSessionIsCreated_ThenItIsTheOneSubscriptionIdSent()
+    {
+        // Given: Paddle answers the session with that subscription's links beside the general overview address
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created,
+            PaddleStub.PortalSession(CustomerId, [SubscriptionId]));
+
+        // When
+        var result = await stub.Client().CreatePortalSessionAsync(CustomerId, SubscriptionId, Token);
+
+        // Then (FR-PT-01): subscription_ids with the one id
+        Assert.Equal("{\"subscription_ids\":[\"sub_fake_0001\"]}", Assert.Single(stub.Requests).Body);
+
+        // And (FR-PT-02): the general overview address is still what is answered
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(PaddleStub.PortalOverviewUrl, result.Value!.OriginalString);
+    }
+
+    [Theory]
+    [InlineData("https://customer-portal.paddle.com/cpl_fake_0001?action=overview&token=pga_fake_token_0001")]
+    [InlineData("https://sandbox-customer-portal.paddle.com/cpl_fake_0001")]
+    [InlineData("HTTPS://Portal.Example.com/billing")]
+    [InlineData("http://localhost:8080/portal?token=pga_fake_token_0001")]
+    public async Task GivenAnOverviewThatIsAWebAddress_WhenAPortalSessionIsCreated_ThenItIsAnswered(string overview)
+    {
+        // Given: an absolute web address, which is all an overview address is held to, as a checkout's is
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created,
+            PaddleStub.PortalSession(CustomerId, overviewUrl: overview));
+
+        // When
+        var result = await stub.Client().CreatePortalSessionAsync(CustomerId, null, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.True(result.Value!.IsAbsoluteUri);
+        Assert.Equal(overview, result.Value.OriginalString);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("{\"urls\":{\"general\":{\"overview\":\"https://sandbox-customer-portal.paddle.com/cpl_fake\"}}}")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":[{\"urls\":{\"general\":{\"overview\":\"https://portal.example.com/c\"}}}]}")]
+    [InlineData("{\"data\":{\"id\":\"cpls_fake_0001\",\"customer_id\":\"ctm_fake_0001\"}}")]
+    [InlineData("{\"data\":{\"urls\":null}}")]
+    [InlineData("{\"data\":{\"urls\":\"https://sandbox-customer-portal.paddle.com/cpl_fake\"}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":null}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":\"https://sandbox-customer-portal.paddle.com/cpl_fake\"}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":null}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":7}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":[\"https://portal.example.com/c\"]}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":{\"url\":\"https://portal.example.com/c\"}}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"\"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"   \"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"/cpl_fake?action=overview\"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"customer-portal.paddle.com/cpl_fake\"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"//customer-portal.paddle.com/cpl_fake\"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"ftp://customer-portal.paddle.com/cpl_fake\"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"file:///cpl_fake\"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"javascript:alert(1)\"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{\"overview\":\"mailto:ada@example.com\"}}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"overview\":\"https://sandbox-customer-portal.paddle.com/cpl_fake\"}}}")]
+    [InlineData("{\"data\":{\"urls\":{\"general\":{},\"subscriptions\":[{\"id\":\"sub_fake_0001\"," +
+                "\"view_subscription\":\"https://sandbox-customer-portal.paddle.com/cpl_fake\"}]}}}")]
+    public async Task GivenA2xxWithoutAnOverviewAddress_WhenAPortalSessionIsCreated_ThenItIsUnavailable(string answer)
+    {
+        // Given: an answer that holds no session with a general overview address that is an absolute web address
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created, answer);
+
+        // When
+        var result = await stub.Client().CreatePortalSessionAsync(CustomerId, SubscriptionId, Token);
+
+        // Then (FR-CL-06): no address is answered that Paddle did not give as the overview's, and none that a
+        // browser would not open as a page
+        Assert.Equal((BillingOutcomes.Unavailable, null, null), (result.Outcome, result.ErrorCode, result.Value));
+        Assert.Equal("Paddle answered POST /customers/{id}/portal-sessions with 201, but not what was asked",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenPaddleRefusesOrFails_WhenAPortalSessionIsCreated_ThenTheOutcomeIsTheClients()
+    {
+        // Given: every refusal of Paddle's and every failure, each for a call of its own
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.NotFound, PaddleStub.Error("not_found"));
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Forbidden,
+            PaddleStub.Error("forbidden", "authentication"));
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Unauthorized,
+            PaddleStub.Error("authentication_malformed", "authentication"));
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.TooManyRequests,
+            PaddleStub.Error("too_many_requests"));
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.BadRequest, "Bad Request", "text/plain");
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.InternalServerError);
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.ServiceUnavailable);
+        stub.Handler.AnswerTimeout(HttpMethod.Post, s_portalPath);
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Post, s_portalPath);
+        var client = stub.Client();
+        var results = new List<BillingResult<Uri>>();
+
+        // When
+        for (var call = 0; call < 9; call++)
+        {
+            results.Add(await client.CreatePortalSessionAsync(CustomerId, call % 2 == 0 ? null : SubscriptionId,
+                Token));
+        }
+
+        // Then (FR-CL-02 – FR-CL-05)
+        Assert.Equal(
+            new (BillingOutcomes, string?)[]
+            {
+                (BillingOutcomes.Rejected, "not_found"), (BillingOutcomes.Rejected, "forbidden"),
+                (BillingOutcomes.Rejected, "authentication_malformed"),
+                (BillingOutcomes.Rejected, "too_many_requests"), (BillingOutcomes.Rejected, null),
+                (BillingOutcomes.Unavailable, null), (BillingOutcomes.Unavailable, null),
+                (BillingOutcomes.Unavailable, null), (BillingOutcomes.Unavailable, null)
+            }, results.Select(result => (result.Outcome, result.ErrorCode)));
+        Assert.All(results, result => Assert.Null(result.Value));
+        Assert.Equal(9, stub.Requests.Count);
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+
+        // And (FR-CL-09): each is logged as what Paddle did, by the path template
+        Assert.Equal(
+            new[]
+            {
+                "Paddle refused POST /customers/{id}/portal-sessions with 404 not_found",
+                "Paddle refused POST /customers/{id}/portal-sessions with 403 forbidden",
+                "Paddle refused POST /customers/{id}/portal-sessions with 401 authentication_malformed",
+                "Paddle refused POST /customers/{id}/portal-sessions with 429 too_many_requests",
+                "Paddle refused POST /customers/{id}/portal-sessions with 400 and no error code",
+                "Paddle failed POST /customers/{id}/portal-sessions with 500",
+                "Paddle failed POST /customers/{id}/portal-sessions with 503",
+                "Paddle timed out on POST /customers/{id}/portal-sessions",
+                "Paddle was unreachable on POST /customers/{id}/portal-sessions"
+            }, stub.Logs.Lines.Select(line => line.Message));
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenAPortalSessionIsCreated_ThenTheIdIsEscaped()
+    {
+        // Given
+        const string id = "ctm fake/0001?status=active&x#y";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, PaddleStub.PortalSessionsPath(id), HttpStatusCode.Created,
+            PaddleStub.PortalSession(id));
+
+        // When
+        var result = await stub.Client().CreatePortalSessionAsync(id, null, Token);
+
+        // Then: one path segment before /portal-sessions, and no query
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal(("/customers/ctm%20fake%2F0001%3Fstatus%3Dactive%26x%23y/portal-sessions", ""),
             (request.Path, request.Query));
     }
 

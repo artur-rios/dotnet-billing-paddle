@@ -11,8 +11,8 @@ behaviour, and then extend it to the full contract of `ArturRios.Billing`'s firs
 
 > **Status:** the provider registers from its settings (UC-01), starts checkouts (UC-02), reads a checkout's state
 > (UC-03), cancels a checkout (UC-04), changes a subscription's plan (UC-05) and its quantity (UC-06), cancels a
-> subscription (UC-07), reads whether a subscription is canceled (UC-08), and reads Paddle's webhooks (UC-11); the
-> other use cases come next.
+> subscription (UC-07), reads whether a subscription is canceled (UC-08), opens the customer portal (UC-09), and
+> reads Paddle's webhooks (UC-11); the last use case, reading prices (UC-10), comes next.
 > `ArturRios.Billing.Paddle` is not on nuget.org until its first release, `0.1.0`.
 
 ## What it does
@@ -341,7 +341,7 @@ view.
 
 | Issue | Work | Spec | Status |
 |---|---|---|---|
-| [#11](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/11) | UC-09 — Open the customer portal | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
+| [#11](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/11) | UC-09 — Open the customer portal | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
 | [#12](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/12) | UC-10 — Read prices | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
 
 ## Contributing

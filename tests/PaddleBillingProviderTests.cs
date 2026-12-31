@@ -18,7 +18,9 @@ namespace ArturRios.Billing.Paddle.Tests;
 ///     the subscription is read to have at the new quantity (FR-SU-03 – FR-SU-05). UC-07: the app cancels a
 ///     subscription, at once or at the end of its period, with the one request that asks Paddle to (FR-SU-06,
 ///     FR-SU-10). UC-08: the app asks whether a subscription is canceled, which Paddle's status for it alone
-///     answers, and nothing that keeps it from being read (FR-SU-07 – FR-SU-09).
+///     answers, and nothing that keeps it from being read (FR-SU-07 – FR-SU-09). UC-09: the app opens the customer
+///     portal, a session Paddle creates for the customer and, when the app names one, a subscription, of which
+///     the general overview address is answered (FR-PT-01, FR-PT-02).
 /// </summary>
 [Trait("Category", "Unit")]
 public sealed class PaddleBillingProviderTests
@@ -39,6 +41,8 @@ public sealed class PaddleBillingProviderTests
     private static readonly string s_subscriptionPath = PaddleStub.SubscriptionPath(SubscriptionId);
 
     private static readonly string s_subscriptionCancelPath = PaddleStub.SubscriptionCancelPath(SubscriptionId);
+
+    private static readonly string s_portalPath = PaddleStub.PortalSessionsPath(CustomerId);
 
     // The time the webhooks of UC-11's tests are signed and read at.
     private static readonly DateTimeOffset s_webhookNow = new(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
@@ -133,6 +137,22 @@ public sealed class PaddleBillingProviderTests
     // A read of whether the subscription is canceled.
     private static Task<BillingResult<SubscriptionCancellationStates>> ReadSubscriptionAsync(PaddleStub stub,
         string id = SubscriptionId) => stub.Provider().GetSubscriptionStateAsync(id, Token);
+
+    // A stub whose next POST /customers/{id}/portal-sessions answers the session Paddle created: its general overview
+    // address and, when the app names a subscription, that subscription's own links.
+    private static PaddleStub Opening(string? subscriptionId = null)
+    {
+        var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created,
+            PaddleStub.PortalSession(CustomerId, subscriptionId is null ? null : new[] { subscriptionId }));
+
+        return stub;
+    }
+
+    // The customer's portal, opened on no subscription unless the test says otherwise.
+    private static Task<BillingResult<Uri>> OpenPortalAsync(PaddleStub stub, string customerId = CustomerId,
+        string? subscriptionId = null) =>
+        stub.Provider().CreatePortalSessionAsync(customerId, subscriptionId, Token);
 
     // A request sent to the stub itself, as Paddle's API would receive it, and the body the stub answers: for what
     // the stub does with a request the provider never makes, and for an answer the provider does not read.
@@ -4502,8 +4522,527 @@ public sealed class PaddleBillingProviderTests
         Assert.Equal(new StubCall(ProviderOperations.ChangePlan), Assert.Single(stub.Calls));
     }
 
+    [Fact]
+    public async Task GivenACustomer_WhenTheAppOpensThePortal_ThenASessionIsCreatedAndItsOverviewAddressIsAnswered()
+    {
+        // Given (UC-09, main flow): a customer Paddle opens a portal session for
+        using var stub = Opening();
+
+        // When (step 1): the app names no subscription
+        var result = await stub.Provider().CreatePortalSessionAsync(CustomerId, null, Token);
+
+        // Then (step 3, FR-PT-02): the session's general overview address, exactly as Paddle wrote it, its token
+        // included
+        Assert.Equal((BillingOutcomes.Ok, null), (result.Outcome, result.ErrorCode));
+        Assert.True(result.Value!.IsAbsoluteUri);
+        Assert.Equal(PaddleStub.PortalOverviewUrl, result.Value.OriginalString);
+
+        // And (step 2, FR-PT-01): one request creates the session, for that customer, and names no subscription
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Post, s_portalPath, ""), (request.Method, request.Path, request.Query));
+        Assert.Equal("/customers/ctm_fake_0001/portal-sessions", request.Path);
+        Assert.Equal("{}", request.Body);
+        Assert.StartsWith("application/json", request.Headers["Content-Type"]);
+
+        // And: it carries the API key (FR-CL-12), and no key of the app's: the contract gives the operation none
+        Assert.Equal($"Bearer {PaddleSettings.ApiKey}", request.Headers["Authorization"]);
+        Assert.DoesNotContain(request.Headers.Keys,
+            name => name.Contains("idempotency", StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionId_WhenTheAppOpensThePortal_ThenTheSessionNamesItAndTheOverviewIsAnswered()
+    {
+        // Given (main flow, with a subscription): Paddle answers the session with that subscription's own links
+        // beside the general overview address
+        using var stub = Opening(SubscriptionId);
+
+        // When
+        var result = await OpenPortalAsync(stub, subscriptionId: SubscriptionId);
+
+        // Then (FR-PT-02): the general overview address still, and none of the subscription's links
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(PaddleStub.PortalOverviewUrl, result.Value!.OriginalString);
+
+        // And (step 2, FR-PT-01): the request names the one subscription, in subscription_ids, and nothing else
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((HttpMethod.Post, s_portalPath, ""), (request.Method, request.Path, request.Query));
+        Assert.Equal("{\"subscription_ids\":[\"sub_fake_0001\"]}", request.Body);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
     [Theory]
-    [InlineData(ProviderOperations.CreatePortalSession, "UC-09")]
+    [InlineData("https://customer-portal.paddle.com/cpl_fake_0001?action=overview&token=pga_fake_token_0001")]
+    [InlineData("https://sandbox-customer-portal.paddle.com/cpl_fake_0001?action=overview&token=pga_fake_token_0001")]
+    [InlineData("https://portal.example.com/billing/overview")]
+    public async Task GivenAnOverviewAddressOfPaddles_WhenThePortalIsOpened_ThenItIsAnsweredAsPaddleWroteIt(
+        string overview)
+    {
+        // Given: the live account's portal, the sandbox's, and a portal on a domain of the seller's
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created,
+            PaddleStub.PortalSession(CustomerId, overviewUrl: overview));
+
+        // When
+        var result = await OpenPortalAsync(stub);
+
+        // Then: nothing is added to the address, and nothing taken from it
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(overview, result.Value!.OriginalString);
+    }
+
+    [Fact]
+    public async Task GivenThePortalIsOpenedTwice_WhenEachIsAnswered_ThenEachIsASessionOfItsOwn()
+    {
+        // Given: a portal session is temporary, and so is its address: Paddle is asked for a new one every time,
+        // and the package keeps none
+        const string first = $"{PaddleStub.PortalUrl}?action=overview&token=pga_fake_token_0001";
+        const string second = $"{PaddleStub.PortalUrl}?action=overview&token=pga_fake_token_0002";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created,
+            PaddleStub.PortalSession(CustomerId, overviewUrl: first));
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created,
+            PaddleStub.PortalSession(CustomerId, overviewUrl: second, id: "cpls_fake_0002"));
+        var provider = stub.Provider();
+
+        // When
+        var opened = await provider.CreatePortalSessionAsync(CustomerId, null, Token);
+        var again = await provider.CreatePortalSessionAsync(CustomerId, null, Token);
+
+        // Then
+        Assert.Equal((first, second), (opened.Value!.OriginalString, again.Value!.OriginalString));
+        Assert.Equal(new[] { $"POST {s_portalPath}", $"POST {s_portalPath}" }, Routes(stub));
+    }
+
+    [Theory]
+    [InlineData(null, HttpStatusCode.NotFound, "not_found")]
+    [InlineData(SubscriptionId, HttpStatusCode.NotFound, "not_found")]
+    [InlineData(SubscriptionId, HttpStatusCode.BadRequest, "bad_request")]
+    [InlineData(null, HttpStatusCode.Conflict, "conflict")]
+    [InlineData(null, HttpStatusCode.TooManyRequests, "too_many_requests")]
+    public async Task GivenAnIdPaddleDoesNotKnow_WhenThePortalIsOpened_ThenItIsRejectedWithPaddlesCode(
+        string? subscriptionId, HttpStatusCode status, string code)
+    {
+        // Given (AF-01): a customer id or a subscription id Paddle does not know, and any other 4xx
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, status, PaddleStub.Error(code));
+
+        // When
+        var result = await OpenPortalAsync(stub, subscriptionId: subscriptionId);
+
+        // Then (FR-CL-02): Rejected with Paddle's code, and no address
+        Assert.Equal((BillingOutcomes.Rejected, code, null), (result.Outcome, result.ErrorCode, result.Value));
+        Assert.Equal($"POST {s_portalPath}", Route(Assert.Single(stub.Requests)));
+        Assert.Equal($"Paddle refused POST /customers/{{id}}/portal-sessions with {(int)status} {code}",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, "forbidden")]
+    [InlineData(HttpStatusCode.Unauthorized, "authentication_malformed")]
+    public async Task GivenAKeyWithoutThePortalPermission_WhenThePortalIsOpened_ThenItIsRejectedWithPaddlesCode(
+        HttpStatusCode status, string code)
+    {
+        // Given (AF-02): a key that may not write customer portal sessions, or one Paddle does not take at all
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, status, PaddleStub.Error(code, "authentication"));
+
+        // When
+        var result = await OpenPortalAsync(stub);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, code, null), (result.Outcome, result.ErrorCode, result.Value));
+        Assert.Single(stub.Requests);
+        Assert.Equal($"Paddle refused POST /customers/{{id}}/portal-sessions with {(int)status} {code}",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenARefusalWithoutAnErrorCode_WhenThePortalIsOpened_ThenItIsRejectedWithNoCode()
+    {
+        // Given: a 4xx that is not Paddle's JSON
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.BadRequest, "Bad Request", "text/plain");
+
+        // When
+        var result = await OpenPortalAsync(stub);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, null, null), (result.Outcome, result.ErrorCode, result.Value));
+        Assert.Equal("Paddle refused POST /customers/{id}/portal-sessions with 400 and no error code",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{\"id\":\"cpls_fake_0001\",\"customer_id\":\"ctm_fake_0001\"}}")]
+    [InlineData("{\"data\":{\"id\":\"cpls_fake_0001\",\"urls\":{\"general\":{},\"subscriptions\":[]}}}")]
+    [InlineData("{\"data\":{\"id\":\"cpls_fake_0001\",\"urls\":{\"general\":{\"overview\":null}}}}")]
+    [InlineData("{\"data\":{\"id\":\"cpls_fake_0001\",\"urls\":{\"general\":{\"overview\":\"\"}}}}")]
+    public async Task GivenASessionWithoutAnOverviewAddress_WhenThePortalIsOpened_ThenItIsUnavailable(string answer)
+    {
+        // Given (AF-03): a 2xx in which Paddle gives no general overview address
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created, answer);
+
+        // When
+        var result = await OpenPortalAsync(stub);
+
+        // Then (FR-CL-06): no address is made up, and what the answer held is not logged
+        Assert.Equal((BillingOutcomes.Unavailable, null, null), (result.Outcome, result.ErrorCode, result.Value));
+        Assert.Equal("Paddle answered POST /customers/{id}/portal-sessions with 201, but not what was asked",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenASessionWithASubscriptionsLinksAlone_WhenThePortalIsOpened_ThenNoneStandsInForTheOverview()
+    {
+        // Given (AF-03): the subscription the app named has its links, and the session no general overview address
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.Created,
+            "{\"data\":{\"id\":\"cpls_fake_0001\",\"customer_id\":\"ctm_fake_0001\",\"urls\":{\"general\":{}," +
+            "\"subscriptions\":[{\"id\":\"sub_fake_0001\"," +
+            $"\"cancel_subscription\":\"{PaddleStub.PortalUrl}?action=cancel_subscription\"," +
+            $"\"update_subscription_payment_method\":\"{PaddleStub.PortalUrl}?action=update\"," +
+            $"\"view_subscription\":\"{PaddleStub.PortalUrl}?action=view_subscription\"}}]}}}}}}");
+
+        // When
+        var result = await OpenPortalAsync(stub, subscriptionId: SubscriptionId);
+
+        // Then (FR-PT-02): the overview address is the one address answered; another is never answered in its place
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.Value));
+    }
+
+    [Fact]
+    public async Task GivenPaddleFails_WhenThePortalIsOpened_ThenItIsUnavailableAndLoggedByPathTemplate()
+    {
+        // Given (AF-04): Paddle fails, times out or cannot be reached
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.ServiceUnavailable);
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Post, s_portalPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Post, s_portalPath);
+
+        // When
+        var failed = await OpenPortalAsync(failing);
+        var timedOut = await OpenPortalAsync(timingOut, subscriptionId: SubscriptionId);
+        var unreached = await OpenPortalAsync(unreachable);
+
+        // Then (FR-CL-03 – FR-CL-05)
+        Assert.Equal((BillingOutcomes.Unavailable, null, null), (failed.Outcome, failed.ErrorCode, failed.Value));
+        Assert.Equal(BillingOutcomes.Unavailable, timedOut.Outcome);
+        Assert.Equal(BillingOutcomes.Unavailable, unreached.Outcome);
+        Assert.Equal("Paddle failed POST /customers/{id}/portal-sessions with 503",
+            Assert.Single(failing.Logs.Lines).Message);
+        Assert.Equal("Paddle timed out on POST /customers/{id}/portal-sessions",
+            Assert.Single(timingOut.Logs.Lines).Message);
+        Assert.Equal("Paddle was unreachable on POST /customers/{id}/portal-sessions",
+            Assert.Single(unreachable.Logs.Lines).Message);
+        Assert.All(new[] { failing, timingOut, unreachable },
+            stub => Assert.Equal($"POST {s_portalPath}", Route(Assert.Single(stub.Requests))));
+    }
+
+    [Theory]
+    [InlineData("", null)]
+    [InlineData(".", null)]
+    [InlineData("..", null)]
+    [InlineData("", SubscriptionId)]
+    [InlineData(".", SubscriptionId)]
+    [InlineData("..", SubscriptionId)]
+    public async Task GivenAnIdThatNamesNoCustomer_WhenThePortalIsOpened_ThenItIsRejectedWithoutCallingPaddle(
+        string id, string? subscriptionId)
+    {
+        // Given: an id that, as a segment of the address, would not name one customer: the request would go to
+        // /customers//portal-sessions (""), to /customers/portal-sessions ("."), which is no customer's of that id,
+        // or to /portal-sessions (".."), which is not even under the customers. No request that creates something
+        // is sent there
+        using var stub = PaddleStub.Start();
+
+        // When
+        var result = await OpenPortalAsync(stub, id, subscriptionId);
+
+        // Then: refused as no customer's id, with no code, since none is Paddle's and the core has none for an id
+        Assert.Equal((BillingOutcomes.Rejected, null, null), (result.Outcome, result.ErrorCode, result.Value));
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Theory]
+    [InlineData("...")]
+    [InlineData(".ctm")]
+    [InlineData("%2E%2E")]
+    [InlineData(" ")]
+    [InlineData("portal-sessions")]
+    public async Task GivenAnIdThatOnlyLooksLikeADotSegment_WhenThePortalIsOpened_ThenPaddleIsAsked(string id)
+    {
+        // Given: an id that stays one segment of the address is Paddle's to know or not
+        var path = PaddleStub.PortalSessionsPath(id);
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, path, HttpStatusCode.NotFound, PaddleStub.Error("not_found"));
+
+        // When
+        var result = await OpenPortalAsync(stub, id);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (result.Outcome, result.ErrorCode));
+        Assert.Equal($"POST {path}", Route(Assert.Single(stub.Requests)));
+    }
+
+    [Fact]
+    public async Task GivenACustomerIdWithCharactersOfAnAddress_WhenThePortalIsOpened_ThenTheyAreEscaped()
+    {
+        // Given: an id names one customer, whatever it holds
+        const string id = "ctm fake/0001?status=active#x";
+        const string escaped = "/customers/ctm%20fake%2F0001%3Fstatus%3Dactive%23x/portal-sessions";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, escaped, HttpStatusCode.Created, PaddleStub.PortalSession(id));
+
+        // When
+        var result = await OpenPortalAsync(stub, id);
+
+        // Then: one path segment before /portal-sessions, and no query
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((escaped, ""), (request.Path, request.Query));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData(" ")]
+    [InlineData("sub fake/0001?status=active#x\"")]
+    public async Task GivenASubscriptionIdOfAnyText_WhenThePortalIsOpened_ThenItIsSentAsGivenAndPaddleAnswersForIt(
+        string subscriptionId)
+    {
+        // Given (AF-01): a subscription id is sent in the body, where no text changes where the request goes: an
+        // id that names no subscription is Paddle's to refuse, as one it does not know is
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_portalPath, HttpStatusCode.BadRequest,
+            PaddleStub.Error("bad_request"));
+
+        // When
+        var result = await OpenPortalAsync(stub, subscriptionId: subscriptionId);
+
+        // Then: the one id, exactly as the app gave it, and Paddle's refusal as the answer
+        Assert.Equal((BillingOutcomes.Rejected, "bad_request"), (result.Outcome, result.ErrorCode));
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((s_portalPath, ""), (request.Path, request.Query));
+        Assert.Equal(subscriptionId,
+            Assert.Single(Body(request).GetProperty("subscription_ids").EnumerateArray()).GetString());
+    }
+
+    [Fact]
+    public async Task GivenNoCustomerId_WhenThePortalIsOpened_ThenTheArgumentIsRefused()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+
+        // Then: a programming error, not an answer of Paddle's
+        await Assert.ThrowsAsync<ArgumentNullException>(() =>
+            stub.Provider().CreatePortalSessionAsync(null!, SubscriptionId, Token));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenTheCallersTokenIsCanceled_WhenThePortalIsOpened_ThenTheCancellationIsTheCallers()
+    {
+        // Given: the one way a call throws
+        using var stub = Opening();
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Then
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            stub.Provider().CreatePortalSessionAsync(CustomerId, null, canceled.Token));
+    }
+
+    [Fact]
+    public async Task GivenAnOkAnswerTheKitQueues_WhenAnyCustomersPortalIsOpened_ThenTheStubAnswersItsAddress()
+    {
+        // Given: the stub as the conformance kit programs it: the next portal session is accepted, whatever
+        // customer it is for, and the kit names no subscription
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.CreatePortalSession, StubAnswer.Ok());
+
+        // When
+        var result = await provider.CreatePortalSessionAsync("ctm_fake_kit_0001", null, Token);
+
+        // Then: the portal's address, absolute, as the kit's portal check asks
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.True(result.Value!.IsAbsoluteUri);
+        Assert.Equal(PaddleStub.PortalOverviewUrl, result.Value.OriginalString);
+        Assert.Equal(new[] { "POST /customers/ctm_fake_kit_0001/portal-sessions" }, Routes(stub));
+
+        // And: the request is one call of the operation, with nothing of a checkout's, and the answer is used up
+        Assert.Equal(new StubCall(ProviderOperations.CreatePortalSession), Assert.Single(stub.Calls));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+        Assert.Empty(stub.Logs.Lines);
+
+        var again = await provider.CreatePortalSessionAsync("ctm_fake_kit_0001", null, Token);
+
+        Assert.Equal(BillingOutcomes.Unavailable, again.Outcome);
+        Assert.Single(stub.Handler.UnmatchedRequests);
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("{}", "")]
+    [InlineData("not json", "")]
+    [InlineData("{\"subscription_ids\":null}", "")]
+    [InlineData("{\"subscription_ids\":[]}", "")]
+    [InlineData("{\"subscription_ids\":[\"sub_fake_kit_0001\"]}", "sub_fake_kit_0001")]
+    [InlineData("{\"subscription_ids\":[\"sub_fake_kit_0001\",\"sub_fake_kit_0002\"]}",
+        "sub_fake_kit_0001 sub_fake_kit_0002")]
+    public async Task GivenAnOkAnswerTheKitQueuesForAPortalSession_WhenTheStubAnswersIt_ThenItIsASessionInPaddlesForm(
+        string body, string named)
+    {
+        var subscriptionIds = named.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+        // Given: a request as Paddle's API takes it, sent to the stub itself to see the whole of its answer, of
+        // which the provider reads the general overview address alone
+        const string id = "ctm_fake_kit_0001";
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.CreatePortalSession, StubAnswer.Ok());
+
+        // When
+        var answer = await PostToAsync(stub, PaddleStub.PortalSessionsPath(id), body);
+
+        // Then: a session of the customer the request names, with the general overview address
+        var session = Data(answer);
+        Assert.StartsWith("cpls_fake_stub_", session.GetProperty("id").GetString());
+        Assert.Equal(id, session.GetProperty("customer_id").GetString());
+        Assert.Equal(PaddleStub.PortalOverviewUrl,
+            session.GetProperty("urls").GetProperty("general").GetProperty("overview").GetString());
+
+        // And: the links of each subscription the request named, and of no other
+        var subscriptions = session.GetProperty("urls").GetProperty("subscriptions").EnumerateArray().ToList();
+        Assert.Equal(subscriptionIds, subscriptions.Select(subscription => subscription.GetProperty("id").GetString()));
+        Assert.All(subscriptions, subscription =>
+        {
+            var named = subscription.GetProperty("id").GetString();
+
+            foreach (var link in new[]
+                     {
+                         "cancel_subscription", "update_subscription_payment_method", "view_subscription"
+                     })
+            {
+                Assert.Equal(
+                    $"{PaddleStub.PortalUrl}?action={link}&subscription_id={named}&token={PaddleStub.PortalToken}",
+                    subscription.GetProperty(link).GetString());
+            }
+        });
+    }
+
+    [Fact]
+    public async Task GivenEachFailureTheKitQueues_WhenAPortalIsOpened_ThenItsRequestFailsInPaddlesForm()
+    {
+        // Given: the kit's neutral answers, each used up by the one request a portal session makes
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        StubAnswer[] answers =
+        [
+            StubAnswer.ClientError("kit_refused"), StubAnswer.ServerError(), StubAnswer.Timeout(),
+            StubAnswer.NetworkFailure(), StubAnswer.NotWhatWasAsked()
+        ];
+        var results = new List<BillingResult<Uri>>();
+
+        // When
+        foreach (var answer in answers)
+        {
+            stub.Answer(ProviderOperations.CreatePortalSession, answer);
+            results.Add(await provider.CreatePortalSessionAsync($"ctm_fake_kit_{results.Count:D4}", null, Token));
+        }
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused"), (results[0].Outcome, results[0].ErrorCode));
+        Assert.All(results.Skip(1), result => Assert.Equal(BillingOutcomes.Unavailable, result.Outcome));
+        Assert.All(results, result => Assert.Null(result.Value));
+        Assert.Equal(5, stub.Calls.Count);
+        Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.CreatePortalSession), call));
+        Assert.All(stub.Requests, request => Assert.Equal(HttpMethod.Post, request.Method));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnswersQueuedForAPortalSessionAndACheckoutWithAnEmail_WhenEachIsCalled_ThenEachGetsItsOwn()
+    {
+        // Given: a checkout with an email looks for its customer, and creates it, under /customers; a portal
+        // session is created under one customer's id, and is told from both by its path
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.CreatePortalSession, StubAnswer.ClientError("kit_refused_portal"));
+        stub.Answer(ProviderOperations.CreateCheckout, StubAnswer.Ok());
+        stub.Answer(ProviderOperations.CancelSubscription, StubAnswer.Ok());
+
+        // When
+        var checkout = await provider.CreateCheckoutAsync(Plan(email: Email), Key, Token);
+        var canceled = await provider.CancelSubscriptionAsync("sub_fake_kit_0001",
+            SubscriptionCancellationTimings.Immediately, SubscriptionCancelKey, Token);
+        var portal = await provider.CreatePortalSessionAsync("ctm_fake_kit_0001", "sub_fake_kit_0001", Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, checkout.Outcome);
+        Assert.Equal((BillingOutcomes.Ok, true), (canceled.Outcome, canceled.Value));
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused_portal"), (portal.Outcome, portal.ErrorCode));
+        Assert.Equal(
+            new[]
+            {
+                ProviderOperations.CreateCheckout, ProviderOperations.CreateCheckout,
+                ProviderOperations.CreateCheckout, ProviderOperations.CancelSubscription,
+                ProviderOperations.CreatePortalSession
+            }, stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenNoAnswerQueued_WhenAPortalIsOpenedOverTheHandlersOwnAnswers_ThenItsCallIsRecorded()
+    {
+        // Given: a test that programs Paddle's answers itself, as the package's own tests do
+        using var stub = Opening(SubscriptionId);
+
+        // When
+        await OpenPortalAsync(stub, subscriptionId: SubscriptionId);
+
+        // Then: the request's path alone says it is a portal session's, so its call is recorded whatever waits
+        Assert.Equal(new StubCall(ProviderOperations.CreatePortalSession), Assert.Single(stub.Calls));
+    }
+
+    [Theory]
+    [InlineData("GET", "/customers/ctm_fake_kit_0001/portal-sessions")]
+    [InlineData("PATCH", "/customers/ctm_fake_kit_0001/portal-sessions")]
+    [InlineData("POST", "/customers//portal-sessions")]
+    [InlineData("POST", "/customers/portal-sessions")]
+    [InlineData("POST", "/portal-sessions")]
+    [InlineData("POST", "/customers/ctm_fake_kit_0001/portal-sessions/cpls_fake_0001")]
+    [InlineData("POST", "/customers/ctm_fake_kit_0001/sub/portal-sessions")]
+    [InlineData("POST", "/subscriptions/sub_fake_kit_0001/portal-sessions")]
+    public async Task GivenARequestThatOnlyResemblesAPortalSessions_WhenTheStubReceivesIt_ThenNoCallIsRecorded(
+        string method, string path)
+    {
+        // Given: requests the provider never makes, sent to the stub itself while an answer for a portal session
+        // waits: only the creation of a session under one customer's id is the operation's
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.CreatePortalSession, StubAnswer.Ok());
+
+        // When
+        await SendToAsync(stub, new HttpMethod(method), path, new StringContent("{}"));
+
+        // Then: no call of any operation, and the answer still waits for the request that is one
+        Assert.Empty(stub.Calls);
+        Assert.Single(stub.Handler.UnmatchedRequests);
+
+        var result = await stub.Provider().CreatePortalSessionAsync("ctm_fake_kit_0001", null, Token);
+
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+    }
+
+    [Theory]
     [InlineData(ProviderOperations.GetPrices, "UC-10")]
     public void GivenAnOperationOfALaterUseCase_WhenTheKitQueuesAnAnswer_ThenTheStubNamesTheUseCase(
         ProviderOperations operation, string useCase)

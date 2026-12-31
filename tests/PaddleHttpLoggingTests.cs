@@ -24,6 +24,12 @@ public sealed class PaddleHttpLoggingTests
     private const string CustomerId = "ctm_fake_customer_not_to_be_logged";
     private const string TransactionId = "txn_fake_transaction_not_to_be_logged";
     private const string SubscriptionId = "sub_fake_subscription_not_to_be_logged";
+    private const string PortalToken = "pga_fake_token_not_to_be_logged";
+
+    // A portal's general overview address: with its token, the customer's way into their billing.
+    private const string PortalOverview =
+        "https://sandbox-customer-portal.paddle.com/cpl_fake_portal_not_to_be_logged?action=overview" +
+        $"&token={PortalToken}";
 
     private static readonly CheckoutRequest s_checkout = CheckoutRequest.ForSubscription("starter",
         BillingCycles.Monthly, Reference, CheckoutStyles.Embedded, customerId: CustomerId, couponCode: "launch");
@@ -70,6 +76,9 @@ public sealed class PaddleHttpLoggingTests
         SubscriptionCancellationTimings timing = SubscriptionCancellationTimings.Immediately) =>
         stub.Provider().CancelSubscriptionAsync(SubscriptionId, timing, Key, Token);
 
+    private static Task<BillingResult<Uri>> OpenPortalAsync(PaddleStub stub, string? subscriptionId = SubscriptionId) =>
+        stub.Provider().CreatePortalSessionAsync(CustomerId, subscriptionId, Token);
+
     // The one line a failed call logs: a warning of the client's, with nothing but what its message shows.
     private static CapturedLog TheLine(PaddleStub stub, params string[] arguments)
     {
@@ -97,7 +106,8 @@ public sealed class PaddleHttpLoggingTests
                      Uri.EscapeDataString(Email), CustomerId, TransactionId, SubscriptionId,
                      PaddleEvents.CustomerId, PaddleSettings.StarterMonthly, PaddleSettings.GrowthYearly,
                      PaddleSettings.LaunchDiscount, PaddleSettings.CheckoutUrl, "sandbox-api.paddle.com", "custom_data",
-                     "price_id"
+                     "price_id", PortalToken, "customer-portal.paddle.com", "cpl_fake_portal_not_to_be_logged",
+                     PaddleStub.PortalToken, "subscription_ids"
                  })
         {
             Assert.DoesNotContain(sensitive, logged);
@@ -1021,6 +1031,112 @@ public sealed class PaddleHttpLoggingTests
         // Then: the package logs only failures, and the client factory logs nothing (FR-CL-11)
         Assert.Equal(BillingOutcomes.Ok, result.Outcome);
         Assert.Single(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAPortalSessionPaddleRefuses_WhenItIsLogged_ThenTheCustomersAndTheSubscriptionsIdsAreNot()
+    {
+        // Given: Paddle's refusal names the customer and the subscription in its detail, which is never read
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, Path, HttpStatusCode.NotFound,
+            $"{{\"error\":{{\"code\":\"not_found\",\"detail\":\"No {SubscriptionId} of {CustomerId}.\"}}}}");
+
+        // When
+        var result = await OpenPortalAsync(stub);
+
+        // Then (FR-CL-09, FR-CL-10): the path template, never the address the request went to, nor what it sent
+        Assert.Equal(BillingOutcomes.Rejected, result.Outcome);
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal(Path, request.Path);
+        Assert.Contains(SubscriptionId, request.Body);
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused POST /customers/{id}/portal-sessions with 404 not_found", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAPortalSessionThatFails_WhenItIsLogged_ThenOnlyTheMethodThePathTemplateAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on the one request a portal session makes
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Post, Path, HttpStatusCode.BadGateway,
+            $"{{\"echo\":\"{CustomerId} {SubscriptionId} {PaddleSettings.ApiKey} {PortalOverview}\"}}");
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Post, Path);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Post, Path);
+
+        // When
+        await OpenPortalAsync(failing);
+        await OpenPortalAsync(timingOut);
+        await OpenPortalAsync(unreachable);
+
+        // Then
+        Assert.Equal("Paddle failed POST /customers/{id}/portal-sessions with 502",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on POST /customers/{id}/portal-sessions",
+            TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on POST /customers/{id}/portal-sessions",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenAPortalSessionWithoutAnOverviewAddress_WhenItIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given: a session that holds the customer, the subscription and that subscription's links, each with the
+        // session's token, and no general overview address
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, Path, HttpStatusCode.Created,
+            $"{{\"data\":{{\"id\":\"cpls_fake_0001\",\"customer_id\":\"{CustomerId}\",\"urls\":{{\"general\":{{}}," +
+            $"\"subscriptions\":[{{\"id\":\"{SubscriptionId}\",\"view_subscription\":\"{PortalOverview}\"}}]}}}}}}");
+
+        // When
+        var result = await OpenPortalAsync(stub);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered POST /customers/{id}/portal-sessions with 201, but not what was asked",
+            line.Message);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(SubscriptionId)]
+    public async Task GivenAPortalThatIsOpened_WhenPaddleAnswersItsCall_ThenNothingIsLogged(string? subscriptionId)
+    {
+        // Given: the session, created, answered with its addresses: each, with its token, lets its holder into the
+        // customer's billing
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, Path, HttpStatusCode.Created, PaddleStub.PortalSession(CustomerId,
+            subscriptionId is null ? null : new[] { subscriptionId }, PortalOverview));
+
+        // When
+        var result = await OpenPortalAsync(stub, subscriptionId);
+
+        // Then: the address is answered to the app and written nowhere: the package logs only failures, and the
+        // client factory logs nothing (FR-CL-10, FR-CL-11)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal(PortalOverview, result.Value!.OriginalString);
+        Assert.Single(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task GivenAPortalSessionTheLibraryRefuses_WhenItIsAnswered_ThenNothingIsLogged(string customerId)
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+
+        // When: an id that names no customer
+        var result = await stub.Provider().CreatePortalSessionAsync(customerId, SubscriptionId, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Rejected, result.Outcome);
+        Assert.Empty(stub.Requests);
         Assert.Empty(stub.Logs.Lines);
     }
 }

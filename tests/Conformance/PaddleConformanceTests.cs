@@ -57,8 +57,10 @@ public static class PaddleConformanceTests
     public sealed class Subscription : SubscriptionConformance<PaddleFixture>;
 
     /// <summary>
-    ///     UC-02's to UC-08's part of the result suite. <c>BillingResultConformance&lt;PaddleFixture&gt;</c> calls all
-    ///     nine operations, so UC-10 derives it and deletes this class.
+    ///     UC-02's to UC-09's part of the result suite, and UC-09's of the portal and price suite.
+    ///     <c>BillingResultConformance&lt;PaddleFixture&gt;</c> calls all nine operations, and
+    ///     <c>PortalAndPriceConformance&lt;PaddleFixture&gt;</c> reads the prices too, so UC-10 derives both and
+    ///     deletes this class.
     /// </summary>
     public sealed class AnsweringACheckout : ConformanceSuite<PaddleFixture>
     {
@@ -473,6 +475,51 @@ public static class PaddleConformanceTests
                     Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
                 }
             });
+
+        [Fact]
+        public Task GivenTheStubAnswersOk_WhenTheKitOpensThePortal_ThenItIsOkWithAnAbsoluteAddress() =>
+            CheckAsync(async check =>
+            {
+                check.Stub.Answer(ProviderOperations.CreatePortalSession, StubAnswer.Ok());
+
+                var result = await OpenPortalAsync(check);
+
+                Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+                Assert.True(result.Value!.IsAbsoluteUri);
+                Assert.Equal(new StubCall(ProviderOperations.CreatePortalSession), Assert.Single(check.Stub.Calls));
+            });
+
+        [Fact]
+        public Task GivenTheStubRefusesWithACode_WhenTheKitOpensThePortal_ThenItIsRejectedWithThatCode() =>
+            CheckAsync(async check =>
+            {
+                var code = $"kit_refused_{check.Sentinels.Tag}";
+                check.Stub.Answer(ProviderOperations.CreatePortalSession, StubAnswer.ClientError(code));
+
+                var result = await OpenPortalAsync(check);
+
+                Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+            });
+
+        [Fact]
+        public Task GivenTheStubFailsInEveryWay_WhenTheKitOpensThePortal_ThenItIsUnavailableAndNeverThrows() =>
+            CheckAsync(async check =>
+            {
+                StubAnswer[] failures =
+                [
+                    StubAnswer.ServerError(), StubAnswer.Timeout(), StubAnswer.NetworkFailure(),
+                    StubAnswer.NotWhatWasAsked()
+                ];
+
+                foreach (var failure in failures)
+                {
+                    check.Stub.Answer(ProviderOperations.CreatePortalSession, failure);
+
+                    var result = await OpenPortalAsync(check);
+
+                    Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+                }
+            });
     }
 
     // The checkout the kit opens: a subscription to the catalog plan, monthly, for one unit, with a reference of the
@@ -518,5 +565,11 @@ public static class PaddleConformanceTests
     // no log line may carry.
     private static Task<BillingResult<SubscriptionCancellationStates>> ReadSubscriptionAsync(CheckContext check) =>
         check.Provider.GetSubscriptionStateAsync(check.Sentinels.Next(SentinelKinds.SubscriptionId),
+            check.CancellationToken);
+
+    // The portal of a customer the stub was never told of, on no subscription as the kit asks, under an id of the
+    // check's own, which no log line may carry.
+    private static Task<BillingResult<Uri>> OpenPortalAsync(CheckContext check) =>
+        check.Provider.CreatePortalSessionAsync(check.Sentinels.Next(SentinelKinds.CustomerId), null,
             check.CancellationToken);
 }
