@@ -21,5 +21,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   plan code the app requires. `PaddleRegistrationOptions` takes the app's required plan codes and its
   `ReferenceProofOptions`. The test project now runs the conformance kit `ArturRios.Billing.Testing` 0.5.0 and its
   settings suite.
+- Starting a checkout (UC-02, #3): `CreateCheckoutAsync` creates a Paddle transaction for the price the plan code and
+  cycle, or the one-off product code, map to, with the quantity, the discount of the coupon code, and the reference
+  with its proof in `custom_data`, under the app's `ReferenceProofOptions`. It answers a session in the embedded
+  style: the transaction's id and its checkout address, the app's checkout page with `_ptxn`, which that page opens
+  with Paddle.js. A request with a customer email and no customer id gets the Paddle customer with that email, found
+  among the active and archived ones or created. A missing or over-long idempotency key, a request
+  `CheckoutRequestValidator` refuses (the reference, the quantity, the cycle, an unknown plan, product or coupon, a
+  malformed email) and the hosted style are Rejected with the library's `billing.` codes before Paddle is called.
+  Paddle's refusal is Rejected with Paddle's error code; a failure, a timeout, an unreachable Paddle, and an answer
+  without an id or a checkout address are Unavailable, and nothing is thrown but the caller's own cancellation.
+  Paddle's API takes no idempotency key, so the key is checked and not sent: a checkout started again after a
+  timeout creates a second draft transaction, and the first is never paid.
+- Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
+  a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
+  a body, a reference, an email or an id.
 
 [Unreleased]: https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/commits/branch/develop

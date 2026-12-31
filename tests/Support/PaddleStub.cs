@@ -1,33 +1,125 @@
+using System.Net;
+using System.Text.Json;
+using System.Web;
 using ArturRios.Billing.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Billing.Paddle.Tests.Support;
 
 /// <summary>
-///     Paddle's REST API, stubbed for the conformance kit: every request the provider under test makes reaches
-///     <see cref="Handler" />, which knows nothing of Paddle; this class turns the kit's neutral answers into Paddle's
-///     routes and JSON bodies. Each use case adds the routes of its operations, ported from Heimdall's stub, and UC-11
-///     the bodies of Paddle's events.
+///     Paddle's REST API, stubbed: every request the provider under test makes goes through
+///     <see cref="Transport" /> and reaches <see cref="Handler" />, which records it and never opens a connection.
 /// </summary>
-public sealed class PaddleStub : IBillingProviderStub
+/// <remarks>
+///     <para>
+///         The package's own tests start one (<see cref="Start" />), program <see cref="Handler" /> with Paddle's
+///         answers by method and path, take a provider registered the way an app registers it
+///         (<see cref="Provider" />), and read what was sent in <see cref="Requests" /> and what was logged in
+///         <see cref="Logs" />.
+///     </para>
+///     <para>
+///         The conformance kit programs it in neutral terms instead (<see cref="Answer" />): an answer queued for an
+///         operation is turned into Paddle's route and JSON body when that operation's next request arrives, whatever
+///         id the request names, and each request is recorded in <see cref="Calls" /> under its operation. Each use
+///         case adds the routes of its operations (<see cref="OperationOf" />, <see cref="Serve" />), and UC-11 the
+///         bodies of Paddle's events.
+///     </para>
+/// </remarks>
+public sealed class PaddleStub : IBillingProviderStub, IDisposable
 {
-    private readonly List<StubCall> _calls = [];
+    /// <summary>Where a transaction is created.</summary>
+    public const string TransactionsPath = "/transactions";
 
-    /// <summary>The handler the provider's typed client sends through; it never opens a connection.</summary>
+    /// <summary>Where customers are listed and created.</summary>
+    public const string CustomersPath = "/customers";
+
+    /// <summary>Paddle's code for a customer created with an email another customer has.</summary>
+    public const string CustomerAlreadyExists = "customer_already_exists";
+
+    private static readonly JsonSerializerOptions s_json = new() { WriteIndented = false };
+
+    private readonly Lock _gate = new();
+    private readonly List<StubCall> _calls = [];
+    private readonly Dictionary<ProviderOperations, Queue<StubAnswer>> _answers = [];
+    private readonly Dictionary<string, string> _customers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<ServiceProvider> _services = [];
+    private int _made;
+
+    /// <summary>Creates a stub that has received nothing and answers nothing yet.</summary>
+    public PaddleStub() => Transport = new Router(this);
+
+    /// <summary>
+    ///     Paddle's answers, queued by method and path, and every request received. A request no answer is queued for
+    ///     is answered with a server error.
+    /// </summary>
     public ProgrammableHttpHandler Handler { get; } = new();
 
     /// <summary>
-    ///     The reference proof options the fixture was registered with: the names a checkout's reference and proof are
-    ///     read under in <c>custom_data</c> (UC-02), and written under in an event (UC-11).
+    ///     The handler the provider's typed client sends through: it gives the request to the kit's queued answers,
+    ///     then to <see cref="Handler" />.
+    /// </summary>
+    public HttpMessageHandler Transport { get; }
+
+    /// <summary>Every line the providers and clients this stub built have logged.</summary>
+    public LogCapture Logs { get; } = new();
+
+    /// <summary>Every request Paddle received, in the order it arrived.</summary>
+    public IReadOnlyList<RecordedRequest> Requests => Handler.Requests;
+
+    /// <summary>
+    ///     The reference proof options the provider was registered with: the names a checkout's reference and proof are
+    ///     read under in <c>custom_data</c>, and written under in an event (UC-11).
     /// </summary>
     public ReferenceProofOptions ProofOptions { get; set; } = ReferenceProofOptions.Default;
 
     /// <inheritdoc />
-    public IReadOnlyList<StubCall> Calls => _calls;
+    public IReadOnlyList<StubCall> Calls
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _calls];
+            }
+        }
+    }
+
+    /// <summary>Starts a stub for one test.</summary>
+    public static PaddleStub Start() => new();
+
+    /// <summary>
+    ///     A provider registered the way an app registers it, from <see cref="PaddleSettings.Valid" /> unless the test
+    ///     gives its own settings, sending every request to this stub and logging into <see cref="Logs" />.
+    /// </summary>
+    public IBillingProvider Provider(Dictionary<string, string?>? settings = null,
+        PaddleRegistrationOptions? options = null) =>
+        Services(settings, options).GetRequiredService<IBillingProvider>();
+
+    /// <summary>The registration's client, over this stub.</summary>
+    internal PaddleClient Client() => Services(null, null).GetRequiredService<PaddleClient>();
 
     /// <inheritdoc />
-    public void Answer(ProviderOperations operation, StubAnswer answer) =>
-        throw new NotSupportedException(
-            $"{UseCaseOf(operation)} adds the stub's route for {operation}; the stub has none yet.");
+    public void Answer(ProviderOperations operation, StubAnswer answer)
+    {
+        ArgumentNullException.ThrowIfNull(answer);
+
+        if (operation != ProviderOperations.CreateCheckout)
+        {
+            throw new NotSupportedException(
+                $"{UseCaseOf(operation)} adds the stub's route for {operation}; the stub has none yet.");
+        }
+
+        lock (_gate)
+        {
+            if (!_answers.TryGetValue(operation, out var queue))
+            {
+                _answers[operation] = queue = new Queue<StubAnswer>();
+            }
+
+            queue.Enqueue(answer);
+        }
+    }
 
     /// <inheritdoc />
     public string SubscriptionEventBody(StubSubscriptionEvent subscriptionEvent) =>
@@ -41,9 +133,246 @@ public sealed class PaddleStub : IBillingProviderStub
     public string MalformedEventBody() =>
         throw new NotSupportedException("UC-11 writes a body that is no event of Paddle's.");
 
+    /// <summary>Disposes the services the stub built its providers and clients from.</summary>
+    public void Dispose()
+    {
+        foreach (var services in _services)
+        {
+            services.Dispose();
+        }
+
+        _services.Clear();
+    }
+
+    /// <summary>A transaction as Paddle answers it, with the fields the package reads and those around them.</summary>
+    public static string Transaction(string id, string status = "draft", string? customerId = null,
+        string checkoutUrl = PaddleSettings.CheckoutUrl) => Data(new Dictionary<string, object?>
+        {
+            ["id"] = id,
+            ["status"] = status,
+            ["customer_id"] = customerId,
+            ["subscription_id"] = null,
+            ["origin"] = "api",
+            ["collection_mode"] = "automatic",
+            ["checkout"] = new Dictionary<string, object?> { ["url"] = $"{checkoutUrl}?_ptxn={id}" }
+        });
+
+    /// <summary>A customer as Paddle answers the one it created.</summary>
+    public static string Customer(string id, string email) => Data(CustomerEntity(id, email));
+
+    /// <summary>The customers Paddle lists for an email: one, or none.</summary>
+    public static string Customers(params (string Id, string Email)[] found) => JsonSerializer.Serialize(
+        new Dictionary<string, object?>
+        {
+            ["data"] = found.Select(customer => CustomerEntity(customer.Id, customer.Email)).ToList(),
+            ["meta"] = new Dictionary<string, object?>
+            {
+                ["request_id"] = "req_fake_stub",
+                ["pagination"] = new Dictionary<string, object?>
+                {
+                    ["per_page"] = 50,
+                    ["has_more"] = false,
+                    ["estimated_total"] = found.Length
+                }
+            }
+        }, s_json);
+
+    /// <summary>An error as Paddle answers it: its type, its code and a sentence about it.</summary>
+    public static string Error(string code, string type = "request_error") => JsonSerializer.Serialize(
+        new Dictionary<string, object?>
+        {
+            ["error"] = new Dictionary<string, object?>
+            {
+                ["type"] = type,
+                ["code"] = code,
+                ["detail"] = "A sentence about the error, which the package never reads.",
+                ["documentation_url"] = $"https://developer.paddle.com/errors/{code}"
+            },
+            ["meta"] = new Dictionary<string, object?> { ["request_id"] = "req_fake_stub" }
+        }, s_json);
+
+    private static string Data(object? data) => JsonSerializer.Serialize(new Dictionary<string, object?>
+    {
+        ["data"] = data,
+        ["meta"] = new Dictionary<string, object?> { ["request_id"] = "req_fake_stub" }
+    }, s_json);
+
+    private static Dictionary<string, object?> CustomerEntity(string id, string email) => new()
+    {
+        ["id"] = id,
+        ["status"] = "active",
+        ["name"] = null,
+        ["email"] = email,
+        ["locale"] = "en"
+    };
+
+    private ServiceProvider Services(Dictionary<string, string?>? settings, PaddleRegistrationOptions? options)
+    {
+        ProofOptions = options?.ReferenceProof ?? ReferenceProofOptions.Default;
+
+        var services = new ServiceCollection();
+        services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Trace).AddProvider(Logs));
+        services.AddPaddleBilling(PaddleSettings.Reader(settings ?? PaddleSettings.Valid()), PaddleSettings.Prefix,
+            options);
+        services.AddHttpClient(PaddleBillingRegistration.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => Transport);
+
+        var built = services.BuildServiceProvider();
+        _services.Add(built);
+
+        return built;
+    }
+
+    // Called for every request, before Handler answers it: records the call of the operation it belongs to and, when
+    // the kit queued an answer for that operation, queues Paddle's form of it on Handler for this very request.
+    private void Route(HttpMethod method, Uri address, string? body)
+    {
+        var path = address.AbsolutePath;
+
+        if (OperationOf(method, path) is not { } operation)
+        {
+            return;
+        }
+
+        var query = HttpUtility.ParseQueryString(address.Query);
+        var sent = Json(body);
+
+        lock (_gate)
+        {
+            _calls.Add(Call(operation, method, path, query["email"], sent));
+
+            if (_answers.TryGetValue(operation, out var queue) && queue.Count > 0)
+            {
+                Serve(queue, method, path, query["email"], sent);
+            }
+        }
+    }
+
+    // The operation a request serves, by its method and the shape of its path. Finding or creating a customer is part
+    // of starting a checkout (FR-CK-21).
+    private static ProviderOperations? OperationOf(HttpMethod method, string path) => (method.Method, path) switch
+    {
+        ("POST", TransactionsPath) => ProviderOperations.CreateCheckout,
+        ("GET" or "POST", CustomersPath) => ProviderOperations.CreateCheckout,
+        _ => null
+    };
+
+    // What Paddle's API saw of a call, in the kit's terms. Paddle takes a checkout's email in the requests that find
+    // or create the customer, so the transaction's call reports the email of the customer it names.
+    private StubCall Call(ProviderOperations operation, HttpMethod method, string path, string? emailAsked,
+        JsonElement sent)
+    {
+        var customData = Member(sent, "custom_data");
+        var email = path == CustomersPath
+            ? method == HttpMethod.Get ? emailAsked : Text(sent, "email")
+            : _customers.FirstOrDefault(customer => customer.Value == Text(sent, "customer_id")).Key;
+
+        return new StubCall(operation)
+        {
+            CustomerEmail = email,
+            Reference = Text(customData, ProofOptions.ReferenceField),
+            Proof = Text(customData, ProofOptions.ProofField)
+        };
+    }
+
+    // Queues Paddle's form of the kit's answer for the request that just arrived. A failure answers the first request
+    // the operation makes; Ok answers every one of them, and is used up by the request that ends the operation.
+    private void Serve(Queue<StubAnswer> queue, HttpMethod method, string path, string? emailAsked, JsonElement sent)
+    {
+        var answer = queue.Peek();
+        var ends = path == TransactionsPath;
+
+        if (ends || answer.Kind is not (StubAnswerKinds.Ok or StubAnswerKinds.Status))
+        {
+            queue.Dequeue();
+        }
+
+        switch (answer.Kind)
+        {
+            case StubAnswerKinds.Timeout:
+                Handler.AnswerTimeout(method, path);
+                break;
+            case StubAnswerKinds.NetworkFailure:
+                Handler.AnswerNetworkFailure(method, path);
+                break;
+            case StubAnswerKinds.ClientError:
+                Handler.Answer(method, path, HttpStatusCode.BadRequest, Error(answer.ErrorCode!));
+                break;
+            case StubAnswerKinds.ServerError:
+                Handler.Answer(method, path, HttpStatusCode.InternalServerError, Error("internal_error", "api_error"));
+                break;
+            case StubAnswerKinds.NotWhatWasAsked:
+                Handler.Answer(method, path, HttpStatusCode.OK, Data(null));
+                break;
+            default:
+                Accept(method, path, emailAsked, sent);
+                break;
+        }
+    }
+
+    // Paddle accepting a request of a checkout: the customer with the email asked, if the stub has one; a new
+    // customer, or a conflict when the email is taken; and the transaction, opening on the address the request gave.
+    private void Accept(HttpMethod method, string path, string? emailAsked, JsonElement sent)
+    {
+        if (path == TransactionsPath)
+        {
+            Handler.Answer(method, path, HttpStatusCode.Created, Transaction($"txn_fake_stub_{++_made:D4}",
+                customerId: Text(sent, "customer_id"),
+                checkoutUrl: Text(Member(sent, "checkout"), "url") ?? PaddleSettings.CheckoutUrl));
+
+            return;
+        }
+
+        if (method == HttpMethod.Get)
+        {
+            Handler.Answer(method, path, HttpStatusCode.OK,
+                emailAsked is not null && _customers.TryGetValue(emailAsked, out var id)
+                    ? Customers((id, emailAsked))
+                    : Customers());
+
+            return;
+        }
+
+        var email = Text(sent, "email") ?? "";
+
+        if (_customers.ContainsKey(email))
+        {
+            Handler.Answer(method, path, HttpStatusCode.Conflict, Error(CustomerAlreadyExists));
+
+            return;
+        }
+
+        _customers[email] = $"ctm_fake_stub_{++_made:D4}";
+        Handler.Answer(method, path, HttpStatusCode.Created, Customer(_customers[email], email));
+    }
+
+    private static JsonElement Json(string? body)
+    {
+        if (string.IsNullOrEmpty(body))
+        {
+            return default;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+
+            return document.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            return default;
+        }
+    }
+
+    private static JsonElement Member(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) ? value : default;
+
+    private static string? Text(JsonElement element, string name) =>
+        Member(element, name) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+
     private static string UseCaseOf(ProviderOperations operation) => operation switch
     {
-        ProviderOperations.CreateCheckout => "UC-02",
         ProviderOperations.GetCheckoutState => "UC-03",
         ProviderOperations.CancelCheckout => "UC-04",
         ProviderOperations.ChangePlan => "UC-05",
@@ -54,4 +383,17 @@ public sealed class PaddleStub : IBillingProviderStub
         ProviderOperations.GetPrices => "UC-10",
         _ => "A later use case"
     };
+
+    // In front of Handler: it shows the stub each request before Handler answers it.
+    private sealed class Router(PaddleStub stub) : DelegatingHandler(stub.Handler)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+            stub.Route(request.Method, request.RequestUri!, body);
+
+            return await base.SendAsync(request, cancellationToken);
+        }
+    }
 }

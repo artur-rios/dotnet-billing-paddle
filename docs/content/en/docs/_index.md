@@ -10,8 +10,8 @@ description: >-
 opened with Paddle.js on the app's own checkout page, subscriptions, the customer portal and Paddle's signed
 webhooks. Paddle is the merchant of record: it sells to the customer and handles sales tax and VAT.
 
-> The package registers the provider from the app's settings; its other use cases come next, and it is not on
-> nuget.org until its first release. The
+> The package registers the provider from the app's settings and starts checkouts; its other use cases come next,
+> and it is not on nuget.org until its first release. The
 > [specifications](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/src/branch/develop/docs/requirements)
 > are the reference for how it behaves.
 
