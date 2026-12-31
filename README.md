@@ -9,9 +9,8 @@ It is an extraction: a working, tested implementation exists in Heimdall (`heimd
 `develop`, commit `fe19831e`). The job is to move it out, take Heimdall's names out of it, keep its
 behaviour, and then extend it to the full contract of `ArturRios.Billing`'s first version.
 
-> **Status:** the foundation is in place (solution, test project wired to the conformance kit, CI and
-> the documentation site); the use cases come next. `ArturRios.Billing.Paddle` has no code yet and is
-> not on nuget.org until its first release, `0.1.0`.
+> **Status:** the provider registers from its settings (UC-01); the other use cases come next.
+> `ArturRios.Billing.Paddle` is not on nuget.org until its first release, `0.1.0`.
 
 ## What it does
 
@@ -121,6 +120,17 @@ Paddle has no checkout page of its own: the checkout opens on the app's page wit
 package supports the embedded style only. The [System Requirements
 Document](docs/requirements/System%20Requirements%20Document.md) gives every setting's format and
 the overload that takes a ready options object.
+
+A missing or wrong setting stops the app at start-up with an `InvalidOperationException` that names the
+setting, never its value, and registering calls nothing at Paddle. An app that builds its settings itself
+passes a ready `PaddleOptions` to the other overload, which checks it by the same rules. Either overload
+takes a `PaddleRegistrationOptions` with the app's required plan codes, so start-up also fails when the
+price map lacks one of them, and its `ReferenceProofOptions`:
+
+```csharp
+services.AddPaddleBilling(Environment.GetEnvironmentVariable, "MYAPP",
+    new PaddleRegistrationOptions { RequiredPlanCodes = ["starter", "growth"] });
+```
 
 ## Setting up Paddle
 
@@ -259,7 +269,7 @@ view.
 
 | Issue | Work | Spec | Status |
 |---|---|---|---|
-| [#2](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/2) | UC-01 — Register the provider | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
+| [#2](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/2) | UC-01 — Register the provider | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
 | [#3](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/3) | UC-02 — Start a checkout | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
 | [#4](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/4) | UC-03 — Read a checkout's state | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
 | [#5](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/5) | UC-04 — Cancel a checkout | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
