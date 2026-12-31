@@ -52,6 +52,14 @@ namespace ArturRios.Billing.Paddle.Tests.Support;
 ///         A cancellation asks for nothing back, so the answer that is not what was asked is, for it, one that is
 ///         not JSON.
 ///     </para>
+///     <para>
+///         A status queued for a read of whether a subscription is canceled is the status of the subscription that
+///         read names, reported exactly as given, one of Paddle's or not, with a cancellation the kit says is
+///         scheduled as Paddle's <c>scheduled_change</c>; an Ok answer, which gives no status, reports the
+///         subscription <c>active</c>. That read is the request a plan change and a quantity change start with: it
+///         is a quantity change's while that change's answer waits, the read of a subscription's state while that
+///         read's answer waits, and a plan change's otherwise.
+///     </para>
 /// </remarks>
 public sealed class PaddleStub : IBillingProviderStub, IDisposable
 {
@@ -169,7 +177,8 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
         if (operation is not (ProviderOperations.CreateCheckout or ProviderOperations.GetCheckoutState
             or ProviderOperations.CancelCheckout or ProviderOperations.ChangePlan
-            or ProviderOperations.ChangeQuantity or ProviderOperations.CancelSubscription))
+            or ProviderOperations.ChangeQuantity or ProviderOperations.CancelSubscription
+            or ProviderOperations.GetSubscriptionState))
         {
             throw new NotSupportedException(
                 $"{UseCaseOf(operation)} adds the stub's route for {operation}; the stub has none yet.");
@@ -434,9 +443,10 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     // read of one is the read a cancel starts with while the kit's answer for a cancel waits, which the kit queues
     // just before it cancels; otherwise it is a read of a checkout's state. A read of one subscription and the
     // request that replaces its items are made by a plan change and by a quantity change alike: they are the
-    // quantity change's while the kit's answer for one waits, and a plan change's otherwise. UC-08, whose read of a
-    // subscription is the same request, tells it apart the same way, by the answer that waits. A cancellation of a
-    // subscription has an address of its own.
+    // quantity change's while the kit's answer for one waits, and a plan change's otherwise. The read of whether a
+    // subscription is canceled is that same read, and is told apart the same way: it is the state's while the kit's
+    // answer for a quantity change does not wait and its own does. A cancellation of a subscription has an address
+    // of its own.
     private ProviderOperations? OperationOf(HttpMethod method, string path) => (method.Method, path) switch
     {
         ("POST", TransactionsPath) => ProviderOperations.CreateCheckout,
@@ -445,9 +455,11 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         ("GET", _) when TransactionIdIn(path) is not null => Waits(ProviderOperations.CancelCheckout)
             ? ProviderOperations.CancelCheckout
             : ProviderOperations.GetCheckoutState,
-        ("GET" or "PATCH", _) when SubscriptionIdIn(path) is not null => Waits(ProviderOperations.ChangeQuantity)
-            ? ProviderOperations.ChangeQuantity
-            : ProviderOperations.ChangePlan,
+        ("GET" or "PATCH", _) when SubscriptionIdIn(path) is not null && Waits(ProviderOperations.ChangeQuantity) =>
+            ProviderOperations.ChangeQuantity,
+        ("GET", _) when SubscriptionIdIn(path) is not null && Waits(ProviderOperations.GetSubscriptionState) =>
+            ProviderOperations.GetSubscriptionState,
+        ("GET" or "PATCH", _) when SubscriptionIdIn(path) is not null => ProviderOperations.ChangePlan,
         ("POST", _) when CancellationIdIn(path) is not null => ProviderOperations.CancelSubscription,
         _ => null
     };
@@ -509,7 +521,8 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     // transaction's creation for a checkout, which may look for its customer first; the one read for a state; for a
     // cancel, the request that cancels, or the read before it when that read reports a transaction Paddle does not
     // cancel, which no request follows; for a plan change or a quantity change, the request that replaces the
-    // items, after the read; and the one request of a subscription's cancellation.
+    // items, after the read; the one request of a subscription's cancellation; and the one read of whether a
+    // subscription is canceled.
     private void Serve(ProviderOperations operation, Queue<StubAnswer> queue, HttpMethod method, string path,
         string? emailAsked, JsonElement sent)
     {
@@ -561,6 +574,10 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
                     Handler.Answer(method, path, HttpStatusCode.OK, CanceledSubscription(CancellationIdIn(path)!,
                         TimingIn(sent) != SubscriptionCancellationTimings.Immediately));
                 }
+                else if (operation == ProviderOperations.GetSubscriptionState)
+                {
+                    Stand(method, path, answer);
+                }
                 else if (method == HttpMethod.Get && operation != ProviderOperations.CreateCheckout)
                 {
                     Report(method, path, StatusOf(answer));
@@ -605,6 +622,27 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
         Handler.Answer(method, path, HttpStatusCode.OK,
             Subscription(SubscriptionIdIn(path)!, priceId, quantity, status));
+    }
+
+    // Paddle answering the read of whether a subscription is canceled: the subscription the path names, in the status
+    // the kit gave, written exactly as given, whether Paddle documents it or not, and active when the kit's answer
+    // gives none; with one item of the stub's own, since the kit names none; and, when the kit says a cancellation
+    // is scheduled, with Paddle's scheduled change for it, the billing period ending then.
+    private void Stand(HttpMethod method, string path, StubAnswer answer)
+    {
+        var status = answer.RawStatus ?? "active";
+        var cancelsAt = answer.CancelsAt is { } scheduled ? PaddleEvents.Time(scheduled) : null;
+
+        // Paddle writes no billing period for a subscription that is paused or canceled.
+        var periodEndsAt = cancelsAt ?? (status is "paused" or "canceled" ? null : PaddleEvents.PeriodEndsAt);
+
+        Handler.Answer(method, path, HttpStatusCode.OK, Data(PaddleEvents.SubscriptionData(
+            SubscriptionIdIn(path)!,
+            status,
+            items: [PaddleEvents.SubscriptionItem(SubscriptionPriceId, SubscriptionQuantity, null)],
+            periodEndsAt: periodEndsAt,
+            scheduledAction: cancelsAt is null ? null : "cancel",
+            scheduledAt: cancelsAt)));
     }
 
     // Paddle accepting a request of a checkout: the customer with the email asked, if the stub has one; a new
@@ -670,7 +708,6 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     private static string UseCaseOf(ProviderOperations operation) => operation switch
     {
-        ProviderOperations.GetSubscriptionState => "UC-08",
         ProviderOperations.CreatePortalSession => "UC-09",
         ProviderOperations.GetPrices => "UC-10",
         _ => "A later use case"

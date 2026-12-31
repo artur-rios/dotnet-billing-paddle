@@ -106,6 +106,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   next billing, or an id it does not know: none is read as canceled, and the app can ask whether the subscription
   is. A failure, a timeout and an unreachable Paddle are Unavailable, and so is a timing that is neither
   Immediately nor AtPeriodEnd, for which Paddle is not called.
+- Reading whether a subscription is canceled (UC-08, #10): `GetSubscriptionStateAsync` reads the subscription and
+  answers from its status alone: Canceled for `canceled`, and NotCanceled for `active`, `trialing`, `past_due` and
+  `paused`, in which Paddle may still take a payment. A subscription canceled at the end of its period keeps its
+  status until then, so it is NotCanceled until Paddle ends it. The operation never answers Rejected: any 4xx of
+  Paddle's, as for an id it does not know or a refused API key, is Unavailable, like a failure, a timeout, an
+  unreachable Paddle and an answer without a status, since a subscription that cannot be read, read as canceled,
+  could suspend a customer who still pays. Any other status is Unavailable too, never a guess, and is logged as a
+  warning with the path template and that status, without the subscription's id. The test project now runs the
+  conformance kit's subscription suite.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.

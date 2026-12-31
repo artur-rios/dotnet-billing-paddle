@@ -36,14 +36,16 @@ internal sealed record PaddleSubscriptionItem(string PriceId, int Quantity);
 ///     <para>
 ///         A 2xx with what the call asked for is Ok; a 4xx is Rejected with Paddle's <c>error.code</c>, when the body
 ///         gives one; a 5xx, a timeout, a network failure and a 2xx the call cannot read are Unavailable (FR-CL-01 –
-///         FR-CL-06). A call never throws for what Paddle or the network does: only the caller's own cancellation ends
-///         it with <see cref="OperationCanceledException" /> (FR-CL-07). No call is retried, and none carries an
-///         idempotency key, since Paddle's API takes none (FR-CL-13).
+///         FR-CL-06). The read of whether a subscription is canceled is the one call whose 4xx is Unavailable too
+///         (FR-SU-08). A call never throws for what Paddle or the network does: only the caller's own cancellation
+///         ends it with <see cref="OperationCanceledException" /> (FR-CL-07). No call is retried, and none carries
+///         an idempotency key, since Paddle's API takes none (FR-CL-13).
 ///     </para>
 ///     <para>
 ///         A call that is not Ok is logged as a warning with its method, its path template, the HTTP status and
 ///         Paddle's error code only: never the key, a secret, a body, a reference, an email or a path with its ids
-///         (FR-CL-09, FR-CL-10). A status the package does not map is logged with the path template too (FR-CK-16).
+///         (FR-CL-09, FR-CL-10). A status the package does not map is logged with the path template too (FR-CK-16,
+///         FR-SU-09).
 ///     </para>
 /// </remarks>
 /// <param name="http">The registration's client.</param>
@@ -182,9 +184,7 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
             return BillingResult<CheckoutStatus>.Ok(new CheckoutStatus(mapped, status));
         }
 
-        // A status is Paddle's word, not the customer's: it is safe to log.
-        logger.LogWarning("Paddle answered {Method} /{Path} with a status the package does not map: {RawStatus}",
-            HttpMethod.Get, TransactionPath, status);
+        Unmapped(TransactionPath, status);
 
         return BillingResult<CheckoutStatus>.Unavailable();
     }
@@ -283,6 +283,52 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
             _ => effectiveFrom, cancellationToken));
 
     /// <summary>
+    ///     Reads whether Paddle has canceled a subscription (<c>GET /subscriptions/{id}</c>), from its status alone:
+    ///     <c>canceled</c> is Canceled; <c>active</c>, <c>trialing</c>, <c>past_due</c> and <c>paused</c>, in which
+    ///     Paddle may still take a payment, are NotCanceled (FR-SU-07). A cancellation scheduled for the end of the
+    ///     billing period leaves the status as it is, and so the subscription not canceled yet.
+    /// </summary>
+    /// <param name="subscriptionId">Paddle's id of the subscription, sent as one escaped path segment.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with Canceled or NotCanceled. Unavailable for everything that keeps the subscription from being read, a
+    ///     4xx included, which this one call does not answer Rejected (FR-SU-08): read as canceled, a subscription
+    ///     Paddle refused to show, or does not know, could suspend a customer who still pays. Unavailable too, logged
+    ///     with the path template and the status, for a status that is none of Paddle's five (FR-SU-09).
+    /// </returns>
+    public async Task<BillingResult<SubscriptionCancellationStates>> GetSubscriptionStateAsync(string subscriptionId,
+        CancellationToken cancellationToken)
+    {
+        var read = await SendAsync(HttpMethod.Get, $"{SubscriptionsPath}/{Uri.EscapeDataString(subscriptionId)}",
+            SubscriptionPath, null, root => Text(root, "data", "status"), cancellationToken);
+
+        // Refused or failed, the call is logged as what it was; neither says anything of the subscription.
+        if (read.Outcome != BillingOutcomes.Ok)
+        {
+            return BillingResult<SubscriptionCancellationStates>.Unavailable();
+        }
+
+        var status = read.Value!;
+
+        SubscriptionCancellationStates? state = SubscriptionStateOf(status) switch
+        {
+            SubscriptionStates.Canceled => SubscriptionCancellationStates.Canceled,
+            SubscriptionStates.Trialing or SubscriptionStates.Active or SubscriptionStates.PastDue
+                or SubscriptionStates.Paused => SubscriptionCancellationStates.NotCanceled,
+            _ => null
+        };
+
+        if (state is { } known)
+        {
+            return BillingResult<SubscriptionCancellationStates>.Ok(known);
+        }
+
+        Unmapped(SubscriptionPath, status);
+
+        return BillingResult<SubscriptionCancellationStates>.Unavailable();
+    }
+
+    /// <summary>
     ///     Whether an id, escaped, is one segment of a path, so that a request for it goes to the one resource it
     ///     names. An empty id leaves the path at its collection; <c>.</c> and <c>..</c>, which escaping leaves as they
     ///     are, are resolved away before a request is sent, to the collection and to what is above it.
@@ -334,6 +380,31 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
         BillingOutcomes.Ok => BillingResult<bool>.Ok(true),
         BillingOutcomes.Rejected => BillingResult<bool>.Rejected(sent.ErrorCode),
         _ => BillingResult<bool>.Unavailable()
+    };
+
+    // A read answered with a status the package does not map: logged by the path template, never with the id. A
+    // status is Paddle's word, not the customer's: it is safe to log.
+    private void Unmapped(string template, string status) => logger.LogWarning(
+        "Paddle answered {Method} /{Path} with a status the package does not map: {RawStatus}", HttpMethod.Get,
+        template, status);
+
+    /// <summary>
+    ///     Paddle's subscription statuses, one to one (FR-WH-08): the one map of them, which the reading of a
+    ///     subscription's event and the read of whether a subscription is canceled (FR-SU-07) share.
+    /// </summary>
+    /// <param name="status">The subscription's status, exactly as Paddle wrote it.</param>
+    /// <returns>
+    ///     The neutral state; Unknown for any status that is none of <c>trialing</c>, <c>active</c>,
+    ///     <c>past_due</c>, <c>paused</c> and <c>canceled</c>, written as Paddle writes them.
+    /// </returns>
+    internal static SubscriptionStates SubscriptionStateOf(string status) => status switch
+    {
+        "trialing" => SubscriptionStates.Trialing,
+        "active" => SubscriptionStates.Active,
+        "past_due" => SubscriptionStates.PastDue,
+        "paused" => SubscriptionStates.Paused,
+        "canceled" => SubscriptionStates.Canceled,
+        _ => SubscriptionStates.Unknown
     };
 
     /// <summary>The first of a subscription's or a transaction's items: the one the package sold.</summary>

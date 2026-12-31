@@ -17,7 +17,8 @@ namespace ArturRios.Billing.Paddle.Tests;
 ///     FR-SU-02, FR-SU-05). UC-06: the app changes a subscription's quantity, whose items are replaced with the price
 ///     the subscription is read to have at the new quantity (FR-SU-03 – FR-SU-05). UC-07: the app cancels a
 ///     subscription, at once or at the end of its period, with the one request that asks Paddle to (FR-SU-06,
-///     FR-SU-10).
+///     FR-SU-10). UC-08: the app asks whether a subscription is canceled, which Paddle's status for it alone
+///     answers, and nothing that keeps it from being read (FR-SU-07 – FR-SU-09).
 /// </summary>
 [Trait("Category", "Unit")]
 public sealed class PaddleBillingProviderTests
@@ -129,13 +130,26 @@ public sealed class PaddleBillingProviderTests
         string id = SubscriptionId, string key = SubscriptionCancelKey) =>
         stub.Provider().CancelSubscriptionAsync(id, timing, key, Token);
 
+    // A read of whether the subscription is canceled.
+    private static Task<BillingResult<SubscriptionCancellationStates>> ReadSubscriptionAsync(PaddleStub stub,
+        string id = SubscriptionId) => stub.Provider().GetSubscriptionStateAsync(id, Token);
+
     // A request sent to the stub itself, as Paddle's API would receive it, and the body the stub answers: for what
     // the stub does with a request the provider never makes, and for an answer the provider does not read.
-    private static async Task<string> PostToAsync(PaddleStub stub, string path, string body)
+    private static Task<string> PostToAsync(PaddleStub stub, string path, string body) =>
+        SendToAsync(stub, HttpMethod.Post, path, new StringContent(body));
+
+    // A read sent to the stub itself, and the body the stub answers: for the whole of an answer the provider reads
+    // one field of.
+    private static Task<string> GetFromAsync(PaddleStub stub, string path) =>
+        SendToAsync(stub, HttpMethod.Get, path, null);
+
+    private static async Task<string> SendToAsync(PaddleStub stub, HttpMethod method, string path,
+        HttpContent? content)
     {
         using var paddle = new HttpMessageInvoker(stub.Transport, false);
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"https://paddle.invalid{path}");
-        request.Content = new StringContent(body);
+        using var request = new HttpRequestMessage(method, $"https://paddle.invalid{path}");
+        request.Content = content;
         using var response = await paddle.SendAsync(request, Token);
 
         return await response.Content.ReadAsStringAsync(Token);
@@ -3970,7 +3984,525 @@ public sealed class PaddleBillingProviderTests
     }
 
     [Theory]
-    [InlineData(ProviderOperations.GetSubscriptionState, "UC-08")]
+    [InlineData("canceled", SubscriptionCancellationStates.Canceled)]
+    [InlineData("active", SubscriptionCancellationStates.NotCanceled)]
+    [InlineData("trialing", SubscriptionCancellationStates.NotCanceled)]
+    [InlineData("past_due", SubscriptionCancellationStates.NotCanceled)]
+    [InlineData("paused", SubscriptionCancellationStates.NotCanceled)]
+    public async Task GivenASubscriptionInADocumentedStatus_WhenTheAppAsksWhetherItIsCanceled_ThenOnlyCanceledIs(
+        string status, SubscriptionCancellationStates expected)
+    {
+        // Given
+        using var stub = Subscribed(status: status);
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then: Canceled for Paddle's canceled alone; every other status Paddle documents may still take a payment
+        // (step 3, FR-SU-07)
+        Assert.Equal((BillingOutcomes.Ok, expected, null), (result.Outcome, result.Value, result.ErrorCode));
+
+        // And: one read of the subscription, which sends nothing but its id and the key (step 2)
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal(($"GET {s_subscriptionPath}", "", null), (Route(request), request.Query, request.Body));
+        Assert.Equal($"Bearer {PaddleSettings.ApiKey}", request.Headers["Authorization"]);
+        Assert.DoesNotContain(request.Headers.Keys,
+            name => name.Contains("idempotency", StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionCanceledAtPeriodEnd_WhenTheAppAsksWhetherItIsCanceled_ThenItIsNotCanceledYet()
+    {
+        // Given: Paddle keeps a subscription canceled at the end of its period in its status, with the cancellation
+        // as its scheduled change, until the period ends (UC-07 AF-03)
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.CanceledSubscription(SubscriptionId, true));
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then: the customer still has what was paid for; only Paddle's status answers Canceled
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.NotCanceled), (result.Outcome, result.Value));
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionCanceledAtOnce_WhenTheAppAsksWhetherItIsCanceled_ThenItIsCanceled()
+    {
+        // Given: what Paddle answers for a subscription a cancellation ended, as after a cancel whose answer was lost
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.CanceledSubscription(SubscriptionId));
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.Canceled), (result.Outcome, result.Value));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, "not_found", "request_error")]
+    [InlineData(HttpStatusCode.Unauthorized, "authentication_malformed", "authentication")]
+    [InlineData(HttpStatusCode.Forbidden, "forbidden", "authentication")]
+    [InlineData(HttpStatusCode.BadRequest, "bad_request", "request_error")]
+    [InlineData(HttpStatusCode.Conflict, "subscription_is_canceled_action_invalid", "request_error")]
+    [InlineData(HttpStatusCode.TooManyRequests, "too_many_requests", "request_error")]
+    public async Task GivenPaddleAnswersA4xx_WhenTheAppAsksWhetherASubscriptionIsCanceled_ThenItIsUnavailable(
+        HttpStatusCode status, string code, string type)
+    {
+        // Given (AF-01): any refusal of Paddle's, an id it does not know and the API key included
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, status, PaddleStub.Error(code, type));
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then: Unavailable, never Rejected and never Canceled: read as canceled, a subscription that cannot be
+        // read could suspend a customer who still pays (FR-SU-08). Paddle's code is logged, not answered
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal($"Paddle refused GET /subscriptions/{{id}} with {(int)status} {code}",
+            Assert.Single(stub.Logs.Lines).Message);
+        Assert.Single(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenA4xxWithoutAnErrorCode_WhenTheAppAsksWhetherASubscriptionIsCanceled_ThenItIsUnavailable()
+    {
+        // Given (AF-01): a 4xx that is not Paddle's JSON
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.NotFound, "Not Found", "text/plain");
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal("Paddle refused GET /subscriptions/{id} with 404 and no error code",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData("deleted")]
+    [InlineData("inactive")]
+    [InlineData("Canceled")]
+    [InlineData("CANCELED")]
+    [InlineData("cancelled")]
+    [InlineData(" canceled")]
+    [InlineData("Active")]
+    [InlineData("")]
+    public async Task GivenAStatusThePackageDoesNotKnow_WhenTheAppAsksWhetherItIsCanceled_ThenItIsUnavailableAndLogged(
+        string status)
+    {
+        // Given (AF-02): a status Paddle does not document, or not as Paddle writes it
+        using var stub = Subscribed(status: status);
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then: never a guess, either way; the status is logged with the path template, without the subscription's
+        // id (FR-SU-09)
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal($"Paddle answered GET /subscriptions/{{id}} with a status the package does not map: {status}",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task GivenPaddleFails_WhenTheAppAsksWhetherASubscriptionIsCanceled_ThenItIsUnavailableAndLogged(
+        HttpStatusCode status)
+    {
+        // Given (AF-03)
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, status);
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal($"Paddle failed GET /subscriptions/{{id}} with {(int)status}",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenPaddleTimesOut_WhenTheAppAsksWhetherASubscriptionIsCanceled_ThenItIsUnavailableAndLogged()
+    {
+        // Given (AF-03)
+        using var stub = PaddleStub.Start();
+        stub.Handler.AnswerTimeout(HttpMethod.Get, s_subscriptionPath);
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Equal("Paddle timed out on GET /subscriptions/{id}", Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenPaddleCannotBeReached_WhenTheAppAsksWhetherASubscriptionIsCanceled_ThenItIsUnavailable()
+    {
+        // Given (AF-03)
+        using var stub = PaddleStub.Start();
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Get, s_subscriptionPath);
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Equal("Paddle was unreachable on GET /subscriptions/{id}", Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\"}}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\",\"status\":null}}")]
+    [InlineData("{\"data\":{\"id\":\"sub_fake_0001\",\"canceled_at\":\"2026-12-05T10:00:00.000000Z\"}}")]
+    public async Task GivenASubscriptionWithoutAStatus_WhenTheAppAsksWhetherItIsCanceled_ThenItIsUnavailable(
+        string answer)
+    {
+        // Given: a 2xx the read cannot find a status in, whatever else it holds
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then (FR-CL-06, FR-SU-08)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Equal("Paddle answered GET /subscriptions/{id} with 200, but not what was asked",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData("", "/subscriptions/")]
+    [InlineData(".", "/subscriptions/")]
+    [InlineData("..", "/")]
+    public async Task GivenAnIdThatNamesNoSubscription_WhenTheAppAsksWhetherItIsCanceled_ThenItIsUnavailable(string id,
+        string path)
+    {
+        // Given: an id that, as a segment of the address, names no one subscription: the read goes to the list of
+        // subscriptions, or to the API's root, and Paddle answers a list, canceled subscriptions in it
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, path, HttpStatusCode.OK,
+            "{\"data\":[{\"id\":\"sub_fake_0001\",\"status\":\"canceled\"}]}");
+
+        // When
+        var result = await ReadSubscriptionAsync(stub, id);
+
+        // Then: a read changes nothing wherever it goes, and what is no subscription is never read as one, canceled
+        // or not
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal($"GET {path}", Route(Assert.Single(stub.Requests)));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenTheAppAsksWhetherItIsCanceled_ThenTheyAreEscaped()
+    {
+        // Given: an id is the app's to pass and Paddle's to know; it names one subscription, whatever it holds
+        const string id = "sub fake/0001?status=canceled#x";
+        const string escaped = "/subscriptions/sub%20fake%2F0001%3Fstatus%3Dcanceled%23x";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, escaped, HttpStatusCode.OK,
+            PaddleStub.Subscription(id, PaddleSettings.StarterMonthly, 1));
+
+        // When
+        var result = await ReadSubscriptionAsync(stub, id);
+
+        // Then: one path segment, and no query
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.NotCanceled), (result.Outcome, result.Value));
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((escaped, ""), (request.Path, request.Query));
+    }
+
+    [Fact]
+    public async Task GivenNoSubscriptionId_WhenTheAppAsksWhetherItIsCanceled_ThenTheArgumentIsRefused()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+
+        // Then: a programming error, not an answer of Paddle's
+        await Assert.ThrowsAsync<ArgumentNullException>(() =>
+            stub.Provider().GetSubscriptionStateAsync(null!, Token));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenTheCallersTokenIsCanceled_WhenTheAppAsksWhetherItIsCanceled_ThenTheCancellationIsTheCallers()
+    {
+        // Given: the one way a call throws
+        using var stub = Subscribed();
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Then
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            stub.Provider().GetSubscriptionStateAsync(SubscriptionId, canceled.Token));
+    }
+
+    [Fact]
+    public async Task GivenACancelPaddleRefusedAsAlreadyCanceled_WhenTheAppAsksWhetherItIsCanceled_ThenPaddleSaysSo()
+    {
+        // Given: what the read is for (UC-07 AF-01): a cancellation Paddle refuses, since an earlier one, whose
+        // answer was lost, ended the subscription already
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Post, s_subscriptionCancelPath, HttpStatusCode.BadRequest,
+            PaddleStub.Error("subscription_is_canceled_action_invalid"));
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.CanceledSubscription(SubscriptionId));
+        var provider = stub.Provider();
+
+        // When
+        var refused = await provider.CancelSubscriptionAsync(SubscriptionId,
+            SubscriptionCancellationTimings.Immediately, SubscriptionCancelKey, Token);
+        var state = await provider.GetSubscriptionStateAsync(SubscriptionId, Token);
+
+        // Then: the refusal is not read as done; Paddle's own word for the subscription is
+        Assert.Equal(BillingOutcomes.Rejected, refused.Outcome);
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.Canceled), (state.Outcome, state.Value));
+        Assert.Equal(new[] { $"POST {s_subscriptionCancelPath}", $"GET {s_subscriptionPath}" }, Routes(stub));
+    }
+
+    [Fact]
+    public async Task GivenStatusesTheKitQueues_WhenAnySubscriptionsStateIsRead_ThenTheStubReportsEachExactlyAsGiven()
+    {
+        // Given: the stub as the conformance kit programs it, with two statuses Paddle documents and one of the
+        // kit's own making, each for the next read, whatever subscription it names
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.GetSubscriptionState, StubAnswer.Status("canceled"));
+        stub.Answer(ProviderOperations.GetSubscriptionState, StubAnswer.Status("past_due"));
+        stub.Answer(ProviderOperations.GetSubscriptionState, StubAnswer.Status("kit-status-0001"));
+
+        // When
+        var canceled = await provider.GetSubscriptionStateAsync("sub_fake_kit_0001", Token);
+        var pastDue = await provider.GetSubscriptionStateAsync("sub_fake_kit_0002", Token);
+        var undocumented = await provider.GetSubscriptionStateAsync("sub_fake_kit_0003", Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.Canceled),
+            (canceled.Outcome, canceled.Value));
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.NotCanceled),
+            (pastDue.Outcome, pastDue.Value));
+        Assert.Equal(BillingOutcomes.Unavailable, undocumented.Outcome);
+        Assert.EndsWith("does not map: kit-status-0001", Assert.Single(stub.Logs.Lines).Message);
+
+        // And: each read is a call of the operation, answered as Paddle answers the subscription it names, and
+        // each answer is used up by its one read
+        Assert.Equal(
+            new[]
+            {
+                "GET /subscriptions/sub_fake_kit_0001", "GET /subscriptions/sub_fake_kit_0002",
+                "GET /subscriptions/sub_fake_kit_0003"
+            }, Routes(stub));
+        Assert.Equal(3, stub.Calls.Count);
+        Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.GetSubscriptionState), call));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+
+        var again = await provider.GetSubscriptionStateAsync("sub_fake_kit_0003", Token);
+
+        Assert.Equal(BillingOutcomes.Unavailable, again.Outcome);
+        Assert.Single(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnOkAnswerTheKitQueues_WhenASubscriptionsStateIsRead_ThenItIsASubscriptionStillActive()
+    {
+        // Given: Ok says no status, so the stub reports a subscription that is billed as usual
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.GetSubscriptionState, StubAnswer.Ok());
+
+        // When
+        var result = await stub.Provider().GetSubscriptionStateAsync("sub_fake_kit_0001", Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.NotCanceled), (result.Outcome, result.Value));
+        Assert.Equal(new StubCall(ProviderOperations.GetSubscriptionState), Assert.Single(stub.Calls));
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Theory]
+    [InlineData("active", true)]
+    [InlineData("active", false)]
+    [InlineData("canceled", false)]
+    [InlineData("kit-status-0001", false)]
+    public async Task GivenAStatusTheKitQueuesForAStateRead_WhenTheStubAnswersIt_ThenItIsThatSubscriptionInPaddlesForm(
+        string status, bool scheduled)
+    {
+        // Given: a read as Paddle's API takes it, sent to the stub itself to see the whole of its answer, of which
+        // the provider reads the status alone
+        const string id = "sub_fake_kit_0001";
+        var cancelsAt = new DateTimeOffset(2027, 1, 5, 10, 0, 0, TimeSpan.Zero);
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.GetSubscriptionState,
+            StubAnswer.Status(status, cancelsAt: scheduled ? cancelsAt : null));
+
+        // When
+        var answer = await GetFromAsync(stub, PaddleStub.SubscriptionPath(id));
+
+        // Then: the subscription the read names, in the status exactly as given, with one item of the stub's own
+        var subscription = Data(answer);
+        Assert.Equal((id, status), (subscription.GetProperty("id").GetString(),
+            subscription.GetProperty("status").GetString()));
+        var item = Assert.Single(subscription.GetProperty("items").EnumerateArray());
+        Assert.Equal((PaddleStub.SubscriptionPriceId, PaddleStub.SubscriptionQuantity),
+            (item.GetProperty("price").GetProperty("id").GetString(), item.GetProperty("quantity").GetInt32()));
+
+        // And: a cancellation the kit says is scheduled is Paddle's scheduled change, at that time, and none otherwise
+        var change = subscription.GetProperty("scheduled_change");
+        Assert.Equal(scheduled ? JsonValueKind.Object : JsonValueKind.Null, change.ValueKind);
+
+        if (scheduled)
+        {
+            Assert.Equal(("cancel", PaddleEvents.Time(cancelsAt)),
+                (change.GetProperty("action").GetString(), change.GetProperty("effective_at").GetString()));
+        }
+    }
+
+    [Fact]
+    public async Task GivenAStatusScheduledToCancelTheKitQueues_WhenASubscriptionsStateIsRead_ThenItIsNotCanceled()
+    {
+        // Given: the kit's word for a subscription canceled at the end of its period
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.GetSubscriptionState,
+            StubAnswer.Status("active", cancelsAt: new DateTimeOffset(2027, 1, 5, 10, 0, 0, TimeSpan.Zero)));
+
+        // When
+        var result = await stub.Provider().GetSubscriptionStateAsync("sub_fake_kit_0001", Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.NotCanceled), (result.Outcome, result.Value));
+    }
+
+    [Fact]
+    public async Task GivenEachFailureTheKitQueues_WhenASubscriptionsStateIsRead_ThenEveryOneIsUnavailable()
+    {
+        // Given: the kit's neutral answers, each used up by the one read
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        StubAnswer[] answers =
+        [
+            StubAnswer.ClientError("kit_refused"), StubAnswer.ServerError(), StubAnswer.Timeout(),
+            StubAnswer.NetworkFailure(), StubAnswer.NotWhatWasAsked()
+        ];
+        var results = new List<BillingResult<SubscriptionCancellationStates>>();
+
+        // When
+        foreach (var answer in answers)
+        {
+            stub.Answer(ProviderOperations.GetSubscriptionState, answer);
+            results.Add(await provider.GetSubscriptionStateAsync($"sub_fake_kit_{results.Count:D4}", Token));
+        }
+
+        // Then: the client error too, which every other operation answers Rejected (core BR-13, FR-SU-08); the stub
+        // answered it in Paddle's form, with its code, which is logged and not answered
+        Assert.All(results, result =>
+            Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode)));
+        Assert.Equal("Paddle refused GET /subscriptions/{id} with 400 kit_refused", stub.Logs.Lines[0].Message);
+        Assert.Equal(Enumerable.Repeat(ProviderOperations.GetSubscriptionState, 5),
+            stub.Calls.Select(call => call.Operation));
+        Assert.All(stub.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnswersQueuedInTurnForAStateReadAndTheTwoChanges_WhenEachIsCalled_ThenEachGetsItsOwn()
+    {
+        // Given: the read of whether a subscription is canceled is the request a plan change and a quantity change
+        // start with, so the stub tells the three apart by the answer that waits, which the kit queues just before
+        // it calls
+        const string id = "sub_fake_kit_0001";
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+
+        // When
+        stub.Answer(ProviderOperations.GetSubscriptionState, StubAnswer.Status("canceled"));
+        var canceled = await provider.GetSubscriptionStateAsync(id, Token);
+        stub.Answer(ProviderOperations.ChangePlan, StubAnswer.Ok());
+        var plan = await provider.ChangePlanAsync(id, "growth", BillingCycles.Yearly, PlanKey, Token);
+        stub.Answer(ProviderOperations.GetSubscriptionState, StubAnswer.ClientError("kit_refused_read"));
+        var unread = await provider.GetSubscriptionStateAsync(id, Token);
+        stub.Answer(ProviderOperations.ChangeQuantity, StubAnswer.Ok());
+        var seats = await provider.ChangeQuantityAsync(id, 2, QuantityKey, Token);
+        stub.Answer(ProviderOperations.GetSubscriptionState, StubAnswer.Ok());
+        var active = await provider.GetSubscriptionStateAsync(id, Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.Canceled),
+            (canceled.Outcome, canceled.Value));
+        Assert.Equal((BillingOutcomes.Ok, true), (plan.Outcome, plan.Value));
+        Assert.Equal(BillingOutcomes.Unavailable, unread.Outcome);
+        Assert.Equal((BillingOutcomes.Ok, true), (seats.Outcome, seats.Value));
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.NotCanceled), (active.Outcome, active.Value));
+        Assert.Equal(
+            new[]
+            {
+                ProviderOperations.GetSubscriptionState, ProviderOperations.ChangePlan, ProviderOperations.ChangePlan,
+                ProviderOperations.GetSubscriptionState, ProviderOperations.ChangeQuantity,
+                ProviderOperations.ChangeQuantity, ProviderOperations.GetSubscriptionState
+            }, stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnswersWaitingForAStateReadAndForOtherOperations_WhenEachIsCalled_ThenEachGetsItsOwn()
+    {
+        // Given: answers queued together; a transaction's requests and a subscription's cancellation are told from
+        // the read of a subscription by their paths, and a quantity change's requests by its answer, which is
+        // looked for first
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.GetSubscriptionState, StubAnswer.Status("paused"));
+        stub.Answer(ProviderOperations.ChangeQuantity, StubAnswer.Ok());
+        stub.Answer(ProviderOperations.CancelSubscription, StubAnswer.ClientError("kit_refused_cancellation"));
+        stub.Answer(ProviderOperations.GetCheckoutState, StubAnswer.Status("paid"));
+
+        // When
+        var checkout = await provider.GetCheckoutStateAsync("txn_fake_kit_0001", Token);
+        var cancellation = await provider.CancelSubscriptionAsync("sub_fake_kit_0001",
+            SubscriptionCancellationTimings.Immediately, SubscriptionCancelKey, Token);
+        var seats = await provider.ChangeQuantityAsync("sub_fake_kit_0001", 2, QuantityKey, Token);
+        var state = await provider.GetSubscriptionStateAsync("sub_fake_kit_0001", Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Ok, CheckoutStates.Paid), (checkout.Outcome, checkout.Value!.State));
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused_cancellation"),
+            (cancellation.Outcome, cancellation.ErrorCode));
+        Assert.Equal((BillingOutcomes.Ok, true), (seats.Outcome, seats.Value));
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.NotCanceled), (state.Outcome, state.Value));
+        Assert.Equal(
+            new[]
+            {
+                ProviderOperations.GetCheckoutState, ProviderOperations.CancelSubscription,
+                ProviderOperations.ChangeQuantity, ProviderOperations.ChangeQuantity,
+                ProviderOperations.GetSubscriptionState
+            }, stub.Calls.Select(call => call.Operation));
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenNoAnswerQueued_WhenAStateIsReadOverTheHandlersOwnAnswers_ThenItsCallIsAPlanChanges()
+    {
+        // Given: a test that programs Paddle's answers itself, as the package's own tests do
+        using var stub = Subscribed(status: "canceled");
+
+        // When
+        var result = await ReadSubscriptionAsync(stub);
+
+        // Then: with no answer of the kit's waiting, nothing tells the read from the one a plan change starts with,
+        // and it is recorded as one's; the kit always queues an answer before a call it then looks for
+        Assert.Equal((BillingOutcomes.Ok, SubscriptionCancellationStates.Canceled), (result.Outcome, result.Value));
+        Assert.Equal(new StubCall(ProviderOperations.ChangePlan), Assert.Single(stub.Calls));
+    }
+
+    [Theory]
     [InlineData(ProviderOperations.CreatePortalSession, "UC-09")]
     [InlineData(ProviderOperations.GetPrices, "UC-10")]
     public void GivenAnOperationOfALaterUseCase_WhenTheKitQueuesAnAnswer_ThenTheStubNamesTheUseCase(
