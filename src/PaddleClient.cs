@@ -65,6 +65,21 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
     // One subscription's path as it is logged: never with the id.
     private const string SubscriptionPath = "subscriptions/{id}";
 
+    // The path a subscription is canceled at, as it is logged: never with the id.
+    private const string SubscriptionCancelPath = "subscriptions/{id}/cancel";
+
+    /// <summary>
+    ///     Paddle's word, in <c>effective_from</c>, for a cancellation that takes effect at once: the subscription is
+    ///     <c>canceled</c>, and no further payment is taken.
+    /// </summary>
+    public const string Immediately = "immediately";
+
+    /// <summary>
+    ///     Paddle's word, in <c>effective_from</c>, for a cancellation at the end of the billing period: the
+    ///     subscription stays as it is, with the cancellation as its scheduled change, until then.
+    /// </summary>
+    public const string NextBillingPeriod = "next_billing_period";
+
     /// <summary>The address the calls go to.</summary>
     public Uri? BaseAddress => http.BaseAddress;
 
@@ -238,16 +253,34 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
         };
 
         // Nothing is read back: the item sent stands for Paddle's 2xx.
-        var sent = await SendAsync(HttpMethod.Patch, $"{SubscriptionsPath}/{Uri.EscapeDataString(subscriptionId)}",
-            SubscriptionPath, body, _ => item, cancellationToken);
-
-        return sent.Outcome switch
-        {
-            BillingOutcomes.Ok => BillingResult<bool>.Ok(true),
-            BillingOutcomes.Rejected => BillingResult<bool>.Rejected(sent.ErrorCode),
-            _ => BillingResult<bool>.Unavailable()
-        };
+        return Done(await SendAsync(HttpMethod.Patch, $"{SubscriptionsPath}/{Uri.EscapeDataString(subscriptionId)}",
+            SubscriptionPath, body, _ => item, cancellationToken));
     }
+
+    /// <summary>
+    ///     Asks Paddle to cancel a subscription (<c>POST /subscriptions/{id}/cancel</c>), at once
+    ///     (<c>effective_from</c> <c>immediately</c>, FR-SU-06) or at the end of its billing period
+    ///     (<c>next_billing_period</c>, FR-SU-10), which Paddle records as a scheduled change. The subscription is
+    ///     not read first: whether it can be canceled, and when, is Paddle's to say.
+    /// </summary>
+    /// <param name="subscriptionId">
+    ///     Paddle's id of the subscription, sent as one escaped path segment: one <see cref="IsOneSegment" /> accepts.
+    /// </param>
+    /// <param name="effectiveFrom">
+    ///     When the cancellation takes effect, in Paddle's words: <see cref="Immediately" /> or
+    ///     <see cref="NextBillingPeriod" />.
+    /// </param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with true for a 2xx in JSON, whatever it holds: the call asks for nothing back, and Paddle's 2xx is its
+    ///     word that the subscription is canceled, or will be. Rejected with Paddle's error code for every 4xx
+    ///     (FR-SU-06): none is read as a subscription that is canceled already, whatever its code.
+    /// </returns>
+    public async Task<BillingResult<bool>> CancelSubscriptionAsync(string subscriptionId, string effectiveFrom,
+        CancellationToken cancellationToken) =>
+        Done(await SendAsync(HttpMethod.Post, $"{SubscriptionsPath}/{Uri.EscapeDataString(subscriptionId)}/cancel",
+            SubscriptionCancelPath, new Dictionary<string, object?> { ["effective_from"] = effectiveFrom },
+            _ => effectiveFrom, cancellationToken));
 
     /// <summary>
     ///     Whether an id, escaped, is one segment of a path, so that a request for it goes to the one resource it
@@ -294,6 +327,14 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
         Text(item, "price", "id") is { Length: > 0 } priceId && Quantity(item) is { } quantity
             ? new PaddleSubscriptionItem(priceId, quantity)
             : null;
+
+    // The result of a change that reads nothing back: true when Paddle answered that it made it.
+    private static BillingResult<bool> Done<T>(BillingResult<T> sent) => sent.Outcome switch
+    {
+        BillingOutcomes.Ok => BillingResult<bool>.Ok(true),
+        BillingOutcomes.Rejected => BillingResult<bool>.Rejected(sent.ErrorCode),
+        _ => BillingResult<bool>.Unavailable()
+    };
 
     /// <summary>The first of a subscription's or a transaction's items: the one the package sold.</summary>
     /// <param name="entity">The subscription or the transaction, as Paddle writes it.</param>
