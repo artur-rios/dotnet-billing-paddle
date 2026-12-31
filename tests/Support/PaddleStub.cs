@@ -24,7 +24,9 @@ namespace ArturRios.Billing.Paddle.Tests.Support;
 ///         id the request names, and each request is recorded in <see cref="Calls" /> under its operation. A status
 ///         queued for a read of a checkout is the status of the transaction that read names, reported exactly as given,
 ///         one of Paddle's or not. Each use case adds the routes of its operations (<see cref="OperationOf" />,
-///         <see cref="Serve" />), and UC-11 the bodies of Paddle's events.
+///         <see cref="Serve" />). The bodies of Paddle's events (<see cref="SubscriptionEventBody" />,
+///         <see cref="PurchaseEventBody" />, <see cref="MalformedEventBody" />) are <see cref="PaddleEvents" />',
+///         in the kit's terms: writing one is no call, and records none.
 ///     </para>
 ///     <para>
 ///         A status queued for a cancel of a checkout is the status of the transaction that cancel names: the stub
@@ -44,6 +46,9 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     /// <summary>Paddle's code for a customer created with an email another customer has.</summary>
     public const string CustomerAlreadyExists = "customer_already_exists";
+
+    // The customer of the events the stub writes for the kit, which names none.
+    private const string EventCustomerId = "ctm_fake_stub_of_an_event";
 
     private static readonly JsonSerializerOptions s_json = new() { WriteIndented = false };
 
@@ -77,9 +82,16 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     /// <summary>
     ///     The reference proof options the provider was registered with: the names a checkout's reference and proof are
-    ///     read under in <c>custom_data</c>, and written under in an event (UC-11).
+    ///     read under in <c>custom_data</c>, and written under in an event.
     /// </summary>
     public ReferenceProofOptions ProofOptions { get; set; } = ReferenceProofOptions.Default;
+
+    /// <summary>
+    ///     The price map the provider was registered with: an event the kit describes by a plan code and cycle, or by
+    ///     a product code, is written with the Paddle price id this maps it to. <see cref="Provider" /> sets it from
+    ///     the settings it registers; a fixture sets it from its own.
+    /// </summary>
+    public PlanMap Prices { get; set; } = PlanMap.Parse(PaddleSettings.PriceIds, PaddleSettings.PriceIdsName);
 
     /// <inheritdoc />
     public IReadOnlyList<StubCall> Calls
@@ -133,17 +145,89 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         }
     }
 
-    /// <inheritdoc />
-    public string SubscriptionEventBody(StubSubscriptionEvent subscriptionEvent) =>
-        throw new NotSupportedException("UC-11 writes the body of Paddle's subscription events.");
+    /// <summary>
+    ///     The body of the <c>subscription.*</c> notification Paddle sends for a subscription in the event's status,
+    ///     unsigned: the status exactly as given; one item, for one seat, of the price <see cref="Prices" /> maps the
+    ///     plan and cycle to, or of a price it maps to nothing when the event names no plan; a scheduled cancellation
+    ///     as Paddle's <c>scheduled_change</c>, with the billing period ending then; and the reference and the proof in
+    ///     <c>custom_data</c>, each under its name in <see cref="ProofOptions" /> when given, and no such field when
+    ///     null.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    ///     <see cref="Prices" /> holds no price for the plan and cycle.
+    /// </exception>
+    public string SubscriptionEventBody(StubSubscriptionEvent subscriptionEvent)
+    {
+        ArgumentNullException.ThrowIfNull(subscriptionEvent);
 
-    /// <inheritdoc />
-    public string PurchaseEventBody(StubPurchaseEvent purchaseEvent) =>
-        throw new NotSupportedException("UC-11 writes the body of Paddle's transaction.completed event.");
+        var status = subscriptionEvent.RawStatus;
+        var priceId = subscriptionEvent.PlanCode is { } plan
+            ? Prices.IdFor(plan, subscriptionEvent.Cycle) ?? throw new InvalidOperationException(
+                $"The stub's price map holds no price for the plan '{plan}' and the cycle {subscriptionEvent.Cycle}.")
+            : PaddleEvents.UnmappedPriceId;
+        var cancelsAt = subscriptionEvent.CancelsAt is { } scheduled ? PaddleEvents.Time(scheduled) : null;
 
-    /// <inheritdoc />
-    public string MalformedEventBody() =>
-        throw new NotSupportedException("UC-11 writes a body that is no event of Paddle's.");
+        // Paddle writes no billing period for a subscription that is paused or canceled.
+        var periodEndsAt = cancelsAt ?? (status is "paused" or "canceled"
+            ? null
+            : PaddleEvents.Time(subscriptionEvent.OccurredAt.AddDays(30)));
+
+        return PaddleEvents.Subscription(
+            status switch
+            {
+                "trialing" => "subscription.trialing",
+                "active" => "subscription.activated",
+                "past_due" => "subscription.past_due",
+                "paused" => "subscription.paused",
+                "canceled" => "subscription.canceled",
+                _ => "subscription.updated"
+            },
+            status,
+            priceId,
+            subscriptionId: subscriptionEvent.SubscriptionId,
+            customerId: EventCustomerId,
+            eventId: subscriptionEvent.EventId,
+            occurredAt: PaddleEvents.Time(subscriptionEvent.OccurredAt),
+            periodEndsAt: periodEndsAt,
+            scheduledAction: cancelsAt is null ? null : "cancel",
+            scheduledAt: cancelsAt,
+            customData: CustomData(subscriptionEvent.Reference, subscriptionEvent.Proof));
+    }
+
+    /// <summary>
+    ///     The body of the <c>transaction.completed</c> notification Paddle sends for a paid one-off purchase,
+    ///     unsigned: a transaction with no subscription, of one unit of the price <see cref="Prices" /> maps the
+    ///     product to, paid in US dollars, with the reference and the proof in <c>custom_data</c>, each under its name
+    ///     in <see cref="ProofOptions" /> when given, and no such field when null.
+    /// </summary>
+    /// <exception cref="InvalidOperationException"><see cref="Prices" /> holds no price for the product.</exception>
+    public string PurchaseEventBody(StubPurchaseEvent purchaseEvent)
+    {
+        ArgumentNullException.ThrowIfNull(purchaseEvent);
+
+        var priceId = Prices.IdFor(purchaseEvent.ProductCode, null) ?? throw new InvalidOperationException(
+            $"The stub's price map holds no price for the product '{purchaseEvent.ProductCode}'.");
+
+        return PaddleEvents.Transaction(
+            transactionId: purchaseEvent.PurchaseId,
+            priceId: priceId,
+            customerId: EventCustomerId,
+            eventId: purchaseEvent.EventId,
+            occurredAt: PaddleEvents.Time(purchaseEvent.OccurredAt),
+            customData: CustomData(purchaseEvent.Reference, purchaseEvent.Proof));
+    }
+
+    /// <summary>
+    ///     A body Paddle would never send, unsigned: a notification without the <c>event_id</c> every event of
+    ///     Paddle's carries, which the package reads Unreadable once it is signed.
+    /// </summary>
+    public string MalformedEventBody() => JsonSerializer.Serialize(new Dictionary<string, object?>
+    {
+        ["event_type"] = "subscription.updated",
+        ["occurred_at"] = PaddleEvents.OccurredAt,
+        ["notification_id"] = "ntf_fake_stub_malformed",
+        ["data"] = new Dictionary<string, object?> { ["id"] = "sub_fake_stub_malformed", ["status"] = "active" }
+    }, s_json);
 
     /// <summary>Disposes the services the stub built its providers and clients from.</summary>
     public void Dispose()
@@ -203,6 +287,30 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
             ["meta"] = new Dictionary<string, object?> { ["request_id"] = "req_fake_stub" }
         }, s_json);
 
+    // An event's custom data: the reference and the proof it carries back from its checkout, each under the name
+    // the provider was registered with, and Paddle's null when it carries neither.
+    private Dictionary<string, string>? CustomData(string? reference, string? proof)
+    {
+        if (reference is null && proof is null)
+        {
+            return null;
+        }
+
+        var custom = new Dictionary<string, string>();
+
+        if (reference is not null)
+        {
+            custom[ProofOptions.ReferenceField] = reference;
+        }
+
+        if (proof is not null)
+        {
+            custom[ProofOptions.ProofField] = proof;
+        }
+
+        return custom;
+    }
+
     private static string Data(object? data) => JsonSerializer.Serialize(new Dictionary<string, object?>
     {
         ["data"] = data,
@@ -231,6 +339,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
         var built = services.BuildServiceProvider();
         _services.Add(built);
+        Prices = built.GetRequiredService<PaddleOptions>().Prices;
 
         return built;
     }

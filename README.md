@@ -10,7 +10,7 @@ It is an extraction: a working, tested implementation exists in Heimdall (`heimd
 behaviour, and then extend it to the full contract of `ArturRios.Billing`'s first version.
 
 > **Status:** the provider registers from its settings (UC-01), starts checkouts (UC-02), reads a checkout's state
-> (UC-03) and cancels a checkout (UC-04); the other use cases come next.
+> (UC-03), cancels a checkout (UC-04) and reads Paddle's webhooks (UC-11); the other use cases come next.
 > `ArturRios.Billing.Paddle` is not on nuget.org until its first release, `0.1.0`.
 
 ## What it does
@@ -199,6 +199,51 @@ Paddle.js reports nothing when it opens nothing (a domain Paddle has not approve
 other account), so a page that gets no `checkout.loaded` event in time should treat the checkout as
 failed (Heimdall's page waited 20 seconds).
 
+### The app's webhook route
+
+The notification destination points at a route of the app's, which hands each request to the package and
+acts on what it read. The package only reads: it stores nothing and changes nothing.
+
+```csharp
+app.MapPost("/billing/paddle/webhook", async (HttpRequest request, IBillingProvider billing) =>
+{
+    using var reader = new StreamReader(request.Body);
+    var body = await reader.ReadToEndAsync();
+
+    switch (billing.ReadWebhook(WebhookHeaders.From(request.Headers), body, DateTimeOffset.UtcNow))
+    {
+        case WebhookReading.Event read:
+            // read.BillingEvent: its EventId, EventType and OccurredAt, and a Subscription, a Purchase or neither.
+            return Results.Ok();
+        case WebhookReading.Unreadable:
+            return Results.BadRequest();
+        default:
+            return Results.Unauthorized();
+    }
+});
+```
+
+- Pass the **raw body**, exactly as received: the signature is of those bytes, and a body that was parsed and
+  written again need not match it. `WebhookHeaders.From` takes the request's headers as the host has them; the
+  package finds `Paddle-Signature` under a name in any case.
+- **Invalid**: the request is not Paddle's, or not of now. It has no `Paddle-Signature`, one that cannot be
+  parsed, no `h1` that is the HMAC-SHA256 of `ts:body` under `{PREFIX}_PADDLE_WEBHOOK_SECRET`, or a `ts` more
+  than five minutes from the time the route passes, either way.
+- **Unreadable**: authentic, and not an event the package can report: not a JSON object, without `event_id`,
+  `event_type` or a valid `occurred_at`, or about a subscription or a one-off purchase it cannot read.
+- **Event**: a `subscription.*` event carries the subscription: its state (`trialing`, `active`, `past_due`,
+  `paused` and `canceled`, one to one; any other status is Unknown) with Paddle's status as it wrote it, the
+  plan code and cycle of its price, the quantity, the trial's and the billing period's end, and whether it is
+  set to cancel when the period ends, with the date. A `transaction.completed` event of a transaction with no
+  subscription carries a one-off purchase: the product code, the quantity, the amount in minor units and the
+  currency. Any other event carries neither.
+- The **reference** is reported only when its proof verifies. Paddle's client-side token is public, so anyone
+  can open a checkout naming any reference; an event of such a checkout is read with no reference.
+- A price id that is not in the price map is reported with no plan or product code, never a guess.
+- Paddle expects a `200` within five seconds, sends an event again when it gets anything else, and does not
+  promise the order of delivery: skip an event whose `EventId` was already applied, and compare `OccurredAt`
+  before applying a change.
+
 ### The checkout page's Content-Security-Policy
 
 The checkout page needs these sources in addition to the app's own policy:
@@ -279,7 +324,7 @@ view.
 
 | Issue | Work | Spec | Status |
 |---|---|---|---|
-| [#6](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/6) | UC-11 — Read a webhook | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
+| [#6](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/6) | UC-11 — Read a webhook | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
 
 ### M-04 — Subscription management
 

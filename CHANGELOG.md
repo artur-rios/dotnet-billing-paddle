@@ -50,6 +50,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for a transaction it created for a subscription, is Rejected with Paddle's error code; a failure, a timeout and
   an unreachable Paddle are Unavailable, and so is a transaction in any other status, which is logged and never
   guessed. The test project now runs the conformance kit's checkout suite.
+- Reading a webhook (UC-11, #6): `ReadWebhook` authenticates a request of Paddle's and reads it into a neutral
+  event, acting on nothing. The request is authentic when its `Paddle-Signature` header, found under a name in any
+  case, carries an `h1` equal to the HMAC-SHA256 of `ts:body` under the webhook secret, with `ts` within five
+  minutes of the `now` the app passes, either way; every `h1` is compared, in constant time, so a secret can be
+  rotated. A request with no such header, one that cannot be parsed, a wrong signature or a stale time is Invalid,
+  and nothing throws. An authentic body that is not a JSON object, or lacks `event_id`, `event_type` or a valid
+  `occurred_at`, is Unreadable. Every `subscription.*` event carries its subscription: Paddle's status mapped one
+  to one (`trialing`, `active`, `past_due`, `paused`, `canceled`) and kept as Paddle wrote it, any other status
+  being Unknown; the plan code and cycle of its first item's price, and none for a price the price map does not
+  hold; that item's quantity and trial end; the billing period's end; and a scheduled cancellation, reported as
+  canceling at period end with its date. A `transaction.completed` event whose transaction has no subscription
+  carries a one-off purchase: its id, the customer, the product code, the quantity, the grand total in minor units
+  and the currency. Any other event carries neither. A subscription event without an id, a status or a first item
+  with a quantity of at least one, and a one-off purchase without an id, such an item, a grand total or a
+  three-letter currency, are Unreadable. The reference is reported only when `custom_data` holds it with a proof
+  that verifies under the app's `ReferenceProofOptions`, and an event without one is still read, with no
+  reference. Reading calls nothing at Paddle and logs nothing. The test project now runs the conformance kit's
+  webhook and reference proof suites, and the README says what an app's webhook route does.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.

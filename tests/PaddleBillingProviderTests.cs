@@ -9,7 +9,10 @@ namespace ArturRios.Billing.Paddle.Tests;
 ///     The provider's operations, each with the use case that built it. UC-02: the app starts a checkout, which
 ///     becomes a Paddle transaction opened on the app's own page (FR-CK-01 – FR-CK-13, FR-CK-21, FR-CL-13). UC-03: the
 ///     app reads where a checkout stands, from its transaction's status (FR-CK-14 – FR-CK-16). UC-04: the app cancels a
-///     checkout, whose transaction is read and, while it is still open, set to canceled (FR-CK-17 – FR-CK-20).
+///     checkout, whose transaction is read and, while it is still open, set to canceled (FR-CK-17 – FR-CK-20). UC-11:
+///     the app hands the provider a webhook, which it reads with the settings it was registered with, and the stub
+///     writes the bodies of Paddle's events for the conformance kit (<see cref="PaddleSignatureTests" /> and
+///     <see cref="PaddleWebhookReaderTests" /> hold the reading itself).
 /// </summary>
 [Trait("Category", "Unit")]
 public sealed class PaddleBillingProviderTests
@@ -23,7 +26,18 @@ public sealed class PaddleBillingProviderTests
 
     private static readonly string s_transactionPath = PaddleStub.TransactionPath(TransactionId);
 
+    // The time the webhooks of UC-11's tests are signed and read at.
+    private static readonly DateTimeOffset s_webhookNow = new(2026, 12, 5, 12, 0, 0, TimeSpan.Zero);
+
     private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    // The data member of a webhook body the stub wrote.
+    private static JsonElement Data(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+
+        return document.RootElement.GetProperty("data").Clone();
+    }
 
     private static CheckoutRequest Plan(string planCode = "starter", BillingCycles cycle = BillingCycles.Monthly,
         string reference = Reference, CheckoutStyles style = CheckoutStyles.Embedded, int quantity = 1,
@@ -1766,6 +1780,279 @@ public sealed class PaddleBillingProviderTests
         // cancel's whatever waits
         Assert.Equal(new[] { ProviderOperations.GetCheckoutState, ProviderOperations.CancelCheckout },
             stub.Calls.Select(call => call.Operation));
+    }
+
+    [Fact]
+    public void GivenASignedSubscriptionEvent_WhenTheProviderReadsIt_ThenTheEventWithNothingAskedOfPaddleOrLogged()
+    {
+        // Given (UC-11, main flow): the provider an app registers, which reads with the settings it was given
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        var body = PaddleEvents.Subscription(quantity: 4, customData: PaddleEvents.CustomData(Reference));
+
+        // When
+        var reading = provider.ReadWebhook(PaddleEvents.Headers(body, s_webhookNow), body, s_webhookNow);
+
+        // Then
+        var read = Assert.IsType<WebhookReading.Event>(reading).BillingEvent;
+        Assert.Equal((PaddleEvents.EventId, "subscription.updated"), (read.EventId, read.EventType));
+        Assert.Equal(PaddleEvents.SubscriptionId, read.Subscription?.Id);
+        Assert.Equal("growth", read.Subscription?.PlanCode);
+        Assert.Equal(4, read.Subscription?.Quantity);
+        Assert.Equal(Reference, read.Subscription?.Reference);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Calls);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public void GivenWebhooksThatAreNotAuthenticOrNotEvents_WhenTheProviderReadsThem_ThenInvalidOrUnreadableUnlogged()
+    {
+        // Given (UC-11, AF-01 – AF-03)
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        var body = PaddleEvents.Subscription(customData: PaddleEvents.CustomData(Reference));
+
+        // When
+        var forged = provider.ReadWebhook(
+            PaddleEvents.Headers(body, s_webhookNow, "pdl_ntfset_fake_of_another_destination"), body, s_webhookNow);
+        var unsigned = provider.ReadWebhook(new Dictionary<string, string>(), body, s_webhookNow);
+        var stale = provider.ReadWebhook(PaddleEvents.Headers(body, s_webhookNow.AddSeconds(-301)), body,
+            s_webhookNow);
+        var unreadable = provider.ReadWebhook(PaddleEvents.Headers("not json", s_webhookNow), "not json",
+            s_webhookNow);
+
+        // Then: the secret, the body and the reference stay out of the logs, which hold nothing at all
+        Assert.Same(WebhookReading.Invalid.Instance, forged);
+        Assert.Same(WebhookReading.Invalid.Instance, unsigned);
+        Assert.Same(WebhookReading.Invalid.Instance, stale);
+        Assert.Same(WebhookReading.Unreadable.Instance, unreadable);
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public void GivenTheAppsProofOptions_WhenTheProviderReadsAnEvent_ThenTheReferenceIsVerifiedWithThem()
+    {
+        // Given (FR-RG-16, FR-WH-15): the options the app registered with are the ones a reference is read by
+        var theirs = new ReferenceProofOptions
+        {
+            Label = "tests/reference-proof/v1",
+            ReferenceField = "customerAccountId",
+            ProofField = "customerAccountProof"
+        };
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider(options: new PaddleRegistrationOptions { ReferenceProof = theirs });
+        var proven = PaddleEvents.Transaction(customData: PaddleEvents.CustomData(Reference, options: theirs));
+        var byDefault = PaddleEvents.Transaction(customData: PaddleEvents.CustomData(Reference));
+
+        // When
+        var read = provider.ReadWebhook(PaddleEvents.Headers(proven, s_webhookNow), proven, s_webhookNow);
+        var other = provider.ReadWebhook(PaddleEvents.Headers(byDefault, s_webhookNow), byDefault, s_webhookNow);
+
+        // Then
+        Assert.Equal(Reference, Assert.IsType<WebhookReading.Event>(read).BillingEvent.Purchase?.Reference);
+        Assert.Null(Assert.IsType<WebhookReading.Event>(other).BillingEvent.Purchase?.Reference);
+        Assert.NotNull(Assert.IsType<WebhookReading.Event>(other).BillingEvent.Purchase);
+    }
+
+    [Theory]
+    [InlineData("trialing", "subscription.trialing", SubscriptionStates.Trialing)]
+    [InlineData("active", "subscription.activated", SubscriptionStates.Active)]
+    [InlineData("past_due", "subscription.past_due", SubscriptionStates.PastDue)]
+    [InlineData("paused", "subscription.paused", SubscriptionStates.Paused)]
+    [InlineData("canceled", "subscription.canceled", SubscriptionStates.Canceled)]
+    [InlineData("kit_status_0001", "subscription.updated", SubscriptionStates.Unknown)]
+    public void GivenAKitSubscriptionEvent_WhenTheStubWritesItsBody_ThenTheProviderReadsWhatTheKitSaid(string status,
+        string eventType, SubscriptionStates state)
+    {
+        // Given: the event in the kit's neutral terms, about the plan the settings map
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        var sent = new StubSubscriptionEvent("evt_fake_kit_0001", "sub_fake_kit_0001", status, s_webhookNow)
+        {
+            PlanCode = "starter",
+            Cycle = BillingCycles.Yearly
+        };
+
+        // When: the status is written exactly as given, one of Paddle's or not
+        var body = stub.SubscriptionEventBody(sent);
+        var read = Assert.IsType<WebhookReading.Event>(
+            provider.ReadWebhook(PaddleEvents.Headers(body, s_webhookNow), body, s_webhookNow)).BillingEvent;
+
+        // Then
+        Assert.Equal(("evt_fake_kit_0001", eventType, s_webhookNow), (read.EventId, read.EventType, read.OccurredAt));
+        var subscription = Assert.IsType<ProviderSubscription>(read.Subscription);
+        Assert.Equal(("sub_fake_kit_0001", state, status),
+            (subscription.Id, subscription.State, subscription.RawStatus));
+        Assert.Equal("starter", subscription.PlanCode);
+        Assert.Equal(BillingCycles.Yearly, subscription.Cycle);
+        Assert.Equal(1, subscription.Quantity);
+        Assert.False(subscription.CancelsAtPeriodEnd);
+        Assert.Null(subscription.Reference);
+        Assert.Equal(JsonValueKind.Null, Data(body).GetProperty("custom_data").ValueKind);
+        Assert.Empty(stub.Calls);
+    }
+
+    [Fact]
+    public void GivenAKitEventOfNoMappedPlan_WhenTheStubWritesItsBody_ThenItNamesAPriceThePriceMapDoesNotHold()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        var sent = new StubSubscriptionEvent("evt_fake_kit_0001", "sub_fake_kit_0001", "active", s_webhookNow);
+
+        // When
+        var body = stub.SubscriptionEventBody(sent);
+        var read = Assert.IsType<WebhookReading.Event>(
+            provider.ReadWebhook(PaddleEvents.Headers(body, s_webhookNow), body, s_webhookNow)).BillingEvent;
+
+        // Then
+        Assert.Equal("active", read.Subscription?.RawStatus);
+        Assert.Null(read.Subscription?.PlanCode);
+        Assert.Null(read.Subscription?.Cycle);
+    }
+
+    [Fact]
+    public void GivenAKitEventScheduledToCancel_WhenTheStubWritesItsBody_ThenPaddlesScheduledChangeSaysWhen()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        var cancelsAt = s_webhookNow.AddDays(30);
+        var sent = new StubSubscriptionEvent("evt_fake_kit_0001", "sub_fake_kit_0001", "active", s_webhookNow)
+        {
+            PlanCode = "starter",
+            Cycle = BillingCycles.Monthly,
+            CancelsAt = cancelsAt
+        };
+
+        // When
+        var body = stub.SubscriptionEventBody(sent);
+        var read = Assert.IsType<WebhookReading.Event>(
+            provider.ReadWebhook(PaddleEvents.Headers(body, s_webhookNow), body, s_webhookNow)).BillingEvent;
+
+        // Then: as Paddle says it, the subscription stays active and its period ends then
+        Assert.Equal("cancel", Data(body).GetProperty("scheduled_change").GetProperty("action").GetString());
+        Assert.Equal(SubscriptionStates.Active, read.Subscription?.State);
+        Assert.True(read.Subscription?.CancelsAtPeriodEnd);
+        Assert.Equal(cancelsAt, read.Subscription?.CancelsAt);
+        Assert.Equal(cancelsAt, read.Subscription?.PeriodEndsAt);
+    }
+
+    [Fact]
+    public void GivenAKitEventWithAReferenceAndAProof_WhenTheStubWritesItsBody_ThenBothAreWrittenUnderTheRegisteredNames()
+    {
+        // Given: a provider registered with names of the app's own, which the stub goes by too
+        var theirs = new ReferenceProofOptions
+        {
+            Label = "tests/reference-proof/v1",
+            ReferenceField = "kit_ref",
+            ProofField = "kit_ref_proof"
+        };
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider(options: new PaddleRegistrationOptions { ReferenceProof = theirs });
+        var proof = ReferenceProof.Sign(Reference, PaddleSettings.WebhookSecret, theirs);
+        var subscribed = new StubSubscriptionEvent("evt_fake_kit_0001", "sub_fake_kit_0001", "active", s_webhookNow)
+        {
+            PlanCode = "starter",
+            Cycle = BillingCycles.Monthly,
+            Reference = Reference,
+            Proof = proof
+        };
+        var bought = new StubPurchaseEvent("evt_fake_kit_0002", "txn_fake_kit_0001", "ebook", s_webhookNow)
+        {
+            Reference = Reference,
+            Proof = proof
+        };
+
+        // When
+        var subscription = stub.SubscriptionEventBody(subscribed);
+        var purchase = stub.PurchaseEventBody(bought);
+        var unproven = stub.PurchaseEventBody(bought with { Proof = null });
+        var empty = stub.SubscriptionEventBody(subscribed with { Reference = null, Proof = "" });
+
+        // Then: each as given, and no field for the one that is null
+        foreach (var body in new[] { subscription, purchase })
+        {
+            var custom = Data(body).GetProperty("custom_data");
+            Assert.Equal(Reference, custom.GetProperty("kit_ref").GetString());
+            Assert.Equal(proof, custom.GetProperty("kit_ref_proof").GetString());
+            Assert.Equal(2, custom.EnumerateObject().Count());
+        }
+
+        Assert.Equal(new[] { "kit_ref" },
+            Data(unproven).GetProperty("custom_data").EnumerateObject().Select(field => field.Name));
+        Assert.Equal("", Data(empty).GetProperty("custom_data").GetProperty("kit_ref_proof").GetString());
+        Assert.Single(Data(empty).GetProperty("custom_data").EnumerateObject());
+        Assert.Equal(Reference, Assert.IsType<WebhookReading.Event>(provider.ReadWebhook(
+            PaddleEvents.Headers(subscription, s_webhookNow), subscription, s_webhookNow)).BillingEvent.Subscription
+            ?.Reference);
+        Assert.Equal(Reference, Assert.IsType<WebhookReading.Event>(provider.ReadWebhook(
+            PaddleEvents.Headers(purchase, s_webhookNow), purchase, s_webhookNow)).BillingEvent.Purchase?.Reference);
+    }
+
+    [Fact]
+    public void GivenAKitPurchaseEvent_WhenTheStubWritesItsBody_ThenTheProviderReadsAPurchaseOfOneUnit()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        var sent = new StubPurchaseEvent("evt_fake_kit_0001", "txn_fake_kit_0001", "ebook", s_webhookNow);
+
+        // When
+        var body = stub.PurchaseEventBody(sent);
+        var read = Assert.IsType<WebhookReading.Event>(
+            provider.ReadWebhook(PaddleEvents.Headers(body, s_webhookNow), body, s_webhookNow)).BillingEvent;
+
+        // Then: a completed transaction that belongs to no subscription
+        Assert.Equal(("evt_fake_kit_0001", "transaction.completed", s_webhookNow),
+            (read.EventId, read.EventType, read.OccurredAt));
+        Assert.Null(read.Subscription);
+        var purchase = Assert.IsType<ProviderPurchase>(read.Purchase);
+        Assert.Equal(("txn_fake_kit_0001", "ebook", 1), (purchase.Id, purchase.ProductCode, purchase.Quantity));
+        Assert.Equal("USD", purchase.CurrencyCode);
+        Assert.True(purchase.Amount > 0);
+        Assert.Null(purchase.Reference);
+        Assert.Equal(JsonValueKind.Null, Data(body).GetProperty("subscription_id").ValueKind);
+        Assert.Equal(JsonValueKind.Null, Data(body).GetProperty("custom_data").ValueKind);
+        Assert.Empty(stub.Calls);
+    }
+
+    [Fact]
+    public void GivenTheStubsMalformedBody_WhenTheProviderReadsItSigned_ThenUnreadable()
+    {
+        // Given: a body Paddle would never send, which lacks what every event of Paddle's carries
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+
+        // When
+        var body = stub.MalformedEventBody();
+        var reading = provider.ReadWebhook(PaddleEvents.Headers(body, s_webhookNow), body, s_webhookNow);
+
+        // Then
+        Assert.Same(WebhookReading.Unreadable.Instance, reading);
+        Assert.Empty(stub.Calls);
+    }
+
+    [Fact]
+    public void GivenAKitEventOfACodeThePriceMapLacks_WhenTheStubWritesItsBody_ThenItSaysWhichCode()
+    {
+        // Given: a fixture whose settings do not map what the kit's catalog names is a fault of the fixture's
+        using var stub = PaddleStub.Start();
+        var subscribed = new StubSubscriptionEvent("evt_fake_kit_0001", "sub_fake_kit_0001", "active", s_webhookNow)
+        {
+            PlanCode = "a-plan-of-no-map",
+            Cycle = BillingCycles.Monthly
+        };
+        var bought = new StubPurchaseEvent("evt_fake_kit_0002", "txn_fake_kit_0001", "a-product-of-no-map",
+            s_webhookNow);
+
+        // Then
+        Assert.Contains("a-plan-of-no-map",
+            Assert.Throws<InvalidOperationException>(() => stub.SubscriptionEventBody(subscribed)).Message);
+        Assert.Contains("a-product-of-no-map",
+            Assert.Throws<InvalidOperationException>(() => stub.PurchaseEventBody(bought)).Message);
     }
 
     [Theory]
