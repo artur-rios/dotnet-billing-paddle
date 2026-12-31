@@ -47,7 +47,8 @@ public sealed class PaddleHttpLoggingTests
         return stub;
     }
 
-    // A stub whose subscription, with its customer, is read: what a plan change finds before it changes it.
+    // A stub whose subscription, with its customer, is read: what a plan change, or a quantity change, finds before it
+    // changes it.
     private static PaddleStub Subscribed()
     {
         var stub = PaddleStub.Start();
@@ -59,6 +60,9 @@ public sealed class PaddleHttpLoggingTests
 
     private static Task<BillingResult<bool>> ChangePlanAsync(PaddleStub stub) =>
         stub.Provider().ChangePlanAsync(SubscriptionId, "growth", BillingCycles.Yearly, Key, Token);
+
+    private static Task<BillingResult<bool>> ChangeQuantityAsync(PaddleStub stub) =>
+        stub.Provider().ChangeQuantityAsync(SubscriptionId, 5, Key, Token);
 
     // The one line a failed call logs: a warning of the client's, with nothing but what its message shows.
     private static CapturedLog TheLine(PaddleStub stub, params string[] arguments)
@@ -654,6 +658,159 @@ public sealed class PaddleHttpLoggingTests
         await provider.ChangePlanAsync(SubscriptionId, "growth", BillingCycles.Yearly, Key.PadRight(256, 'k'), Token);
         await provider.ChangePlanAsync(SubscriptionId, "plan-not-to-be-logged", BillingCycles.Yearly, Key, Token);
         await provider.ChangePlanAsync("..", "growth", BillingCycles.Yearly, Key, Token);
+
+        // Then
+        Assert.Empty(stub.Requests);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAQuantityChangePaddleRefuses_WhenItIsLogged_ThenTheSubscriptionsIdAndTheAppsKeyAreNot()
+    {
+        // Given: Paddle's refusal names the subscription and the range its price allows in its detail, which is
+        // never read
+        using var stub = Subscribed();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.BadRequest,
+            "{\"error\":{\"code\":\"subscription_quantity_not_valid\"," +
+            $"\"detail\":\"{SubscriptionId}: {PaddleSettings.StarterMonthly} must be between 10 and 20.\"}}}}");
+
+        // When
+        await ChangeQuantityAsync(stub);
+
+        // Then (FR-CL-09, FR-CL-10)
+        Assert.Equal(new[] { s_subscriptionPath, s_subscriptionPath }, stub.Requests.Select(request => request.Path));
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused PATCH /subscriptions/{id} with 400 subscription_quantity_not_valid",
+            line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAQuantityChangeThatFails_WhenItIsLogged_ThenOnlyTheMethodThePathTemplateAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on the request that changes
+        using var failing = Subscribed();
+        failing.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.BadGateway,
+            $"{{\"echo\":\"{SubscriptionId} {PaddleSettings.ApiKey} {Key} {PaddleSettings.StarterMonthly}\"}}");
+        using var timingOut = Subscribed();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Patch, s_subscriptionPath);
+        using var unreachable = Subscribed();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Patch, s_subscriptionPath);
+
+        // When
+        await ChangeQuantityAsync(failing);
+        await ChangeQuantityAsync(timingOut);
+        await ChangeQuantityAsync(unreachable);
+
+        // Then
+        Assert.Equal("Paddle failed PATCH /subscriptions/{id} with 502",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on PATCH /subscriptions/{id}", TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on PATCH /subscriptions/{id}",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenAQuantityChangeAnsweredWithWhatIsNotJson_WhenItIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given
+        using var stub = Subscribed();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.OK,
+            $"<html>{SubscriptionId} {PaddleSettings.StarterMonthly}</html>", "text/html");
+
+        // When
+        await ChangeQuantityAsync(stub);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered PATCH /subscriptions/{id} with 200, but not what was asked", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAQuantityChangeWhoseReadPaddleRefuses_WhenItIsLogged_ThenTheLineIsTheReads()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.NotFound,
+            $"{{\"error\":{{\"code\":\"not_found\",\"detail\":\"No {SubscriptionId}.\"}}}}");
+
+        // When
+        await ChangeQuantityAsync(stub);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused GET /subscriptions/{id} with 404 not_found", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAQuantityChangeWhoseReadFails_WhenItIsLogged_ThenOnlyMethodPathTemplateAndStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on the read a quantity change starts with
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.ServiceUnavailable,
+            $"{{\"echo\":\"{SubscriptionId} {PaddleSettings.ApiKey} {Key}\"}}");
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Get, s_subscriptionPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Get, s_subscriptionPath);
+
+        // When
+        await ChangeQuantityAsync(failing);
+        await ChangeQuantityAsync(timingOut);
+        await ChangeQuantityAsync(unreachable);
+
+        // Then
+        Assert.Equal("Paddle failed GET /subscriptions/{id} with 503",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on GET /subscriptions/{id}", TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on GET /subscriptions/{id}",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenASubscriptionWithoutAnItem_WhenTheQuantityChangesReadIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given: a subscription the read finds no item in, which names its customer
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.SubscriptionOf(SubscriptionId, "active"));
+
+        // When
+        await ChangeQuantityAsync(stub);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered GET /subscriptions/{id} with 200, but not what was asked", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAQuantityThatChanges_WhenPaddleAnswersItsCalls_ThenNothingIsLogged()
+    {
+        // Given: the read and the change, both accepted
+        using var stub = Subscribed();
+        stub.Handler.Answer(HttpMethod.Patch, s_subscriptionPath, HttpStatusCode.OK,
+            PaddleStub.Subscription(SubscriptionId, PaddleSettings.StarterMonthly, 5));
+
+        // When
+        var result = await ChangeQuantityAsync(stub);
+
+        // Then: the package logs only failures, and the client factory logs nothing (FR-CL-11)
+        Assert.Equal((BillingOutcomes.Ok, true), (result.Outcome, result.Value));
+        Assert.Equal(2, stub.Requests.Count);
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAQuantityChangeTheLibraryRefuses_WhenItIsAnswered_ThenNothingIsLogged()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+
+        // When: no key, a key too long, a quantity below one, and an id that names no subscription
+        await provider.ChangeQuantityAsync(SubscriptionId, 5, "", Token);
+        await provider.ChangeQuantityAsync(SubscriptionId, 5, Key.PadRight(256, 'k'), Token);
+        await provider.ChangeQuantityAsync(SubscriptionId, 0, Key, Token);
+        await provider.ChangeQuantityAsync("..", 5, Key, Token);
 
         // Then
         Assert.Empty(stub.Requests);

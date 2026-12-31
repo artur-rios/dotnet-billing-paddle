@@ -81,6 +81,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   timeout and an unreachable Paddle, on the read or on the change, are Unavailable, and so is a subscription read
   without a first item of a price and at least one seat. The subscription's status is not held against the change:
   whether it may be changed is Paddle's to say.
+- Changing a subscription's quantity (UC-06, #8): `ChangeQuantityAsync` changes how many seats a subscription pays
+  for, keeping its plan. It reads the subscription for the price of its first item, then replaces the
+  subscription's items with that price, exactly as Paddle reported it, at the new quantity, with
+  `proration_billing_mode` `prorated_immediately`: prorated and charged at once. Paddle replaces the whole item
+  list, so an item the subscription holds beside its first is not kept. The quantity is the number of seats to end
+  at, never a number to add. A missing or over-long idempotency key is Rejected with the library's `billing.` code,
+  and a quantity below one with `billing.quantity_invalid`, before Paddle is called; the key is not sent, since
+  Paddle takes none, and a change repeated after a timeout asks for the same items again. An id that is empty, `.`
+  or `..`, which names no subscription, is Rejected with no error code before Paddle is called. Paddle's refusal of
+  the read, as for an id it does not know, or of the change, as for a quantity outside the range the price allows
+  (`subscription_quantity_not_valid`), a canceled subscription or one within 30 minutes of its next billing, is
+  Rejected with Paddle's error code; a failure, a timeout and an unreachable Paddle, on the read or on the change,
+  are Unavailable, and so is a subscription read without a first item of a price and at least one seat. Neither the
+  price's range nor the subscription's status is held against the change: both are Paddle's to say.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.
