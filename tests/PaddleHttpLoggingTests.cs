@@ -30,6 +30,8 @@ public sealed class PaddleHttpLoggingTests
     private static readonly CheckoutRequest s_firstCheckout = CheckoutRequest.ForSubscription("starter",
         BillingCycles.Monthly, Reference, CheckoutStyles.Embedded, customerEmail: Email);
 
+    private static readonly string s_transactionPath = PaddleStub.TransactionPath(TransactionId);
+
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     // The one line a failed call logs: a warning of the client's, with nothing but what its message shows.
@@ -255,6 +257,97 @@ public sealed class PaddleHttpLoggingTests
         await stub.Provider().CreateCheckoutAsync(s_checkout, "", Token);
 
         // Then
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenAStatusThePackageDoesNotMap_WhenItIsLogged_ThenThePathTemplateAndTheStatusAreAll()
+    {
+        // Given: a transaction, with its customer, in a status Paddle does not document
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "pending", CustomerId));
+
+        // When
+        await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then (FR-CK-16): the status is Paddle's word, not the customer's, and the transaction's id is not logged
+        var line = TheLine(stub, "Method", "Path", "RawStatus");
+        Assert.Equal("Paddle answered GET /transactions/{id} with a status the package does not map: pending",
+            line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAReadPaddleRefuses_WhenItIsLogged_ThenTheTransactionsIdInItsAddressIsNot()
+    {
+        // Given: Paddle's refusal names the transaction in its detail, which is never read
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.NotFound,
+            $"{{\"error\":{{\"code\":\"not_found\",\"detail\":\"No {TransactionId}.\"}}}}");
+
+        // When
+        await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then (FR-CL-09, FR-CL-10)
+        Assert.Equal(s_transactionPath, Assert.Single(stub.Requests).Path);
+        var line = TheLine(stub, "Method", "Path", "Status", "ErrorCode");
+        Assert.Equal("Paddle refused GET /transactions/{id} with 404 not_found", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenAReadThatFails_WhenItIsLogged_ThenOnlyTheMethodThePathTemplateAndTheStatusAre()
+    {
+        // Given: a failure, a timeout and an unreachable Paddle, each on a read of its own
+        using var failing = PaddleStub.Start();
+        failing.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.BadGateway,
+            $"{{\"echo\":\"{TransactionId} {PaddleSettings.ApiKey}\"}}");
+        using var timingOut = PaddleStub.Start();
+        timingOut.Handler.AnswerTimeout(HttpMethod.Get, s_transactionPath);
+        using var unreachable = PaddleStub.Start();
+        unreachable.Handler.AnswerNetworkFailure(HttpMethod.Get, s_transactionPath);
+
+        // When
+        await failing.Provider().GetCheckoutStateAsync(TransactionId, Token);
+        await timingOut.Provider().GetCheckoutStateAsync(TransactionId, Token);
+        await unreachable.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then
+        Assert.Equal("Paddle failed GET /transactions/{id} with 502",
+            TheLine(failing, "Method", "Path", "Status").Message);
+        Assert.Equal("Paddle timed out on GET /transactions/{id}", TheLine(timingOut, "Method", "Path").Message);
+        Assert.Equal("Paddle was unreachable on GET /transactions/{id}",
+            TheLine(unreachable, "Method", "Path").Message);
+    }
+
+    [Fact]
+    public async Task GivenATransactionWithoutAStatus_WhenTheReadIsLogged_ThenWhatItHeldIsNot()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            $"{{\"data\":{{\"id\":\"{TransactionId}\",\"customer_id\":\"{CustomerId}\"}}}}");
+
+        // When
+        await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then
+        var line = TheLine(stub, "Method", "Path", "Status");
+        Assert.Equal("Paddle answered GET /transactions/{id} with 200, but not what was asked", line.Message);
+    }
+
+    [Fact]
+    public async Task GivenACheckoutsStateThatIsRead_WhenPaddleAnswersIt_ThenNothingIsLogged()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, "paid", CustomerId));
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
         Assert.Empty(stub.Logs.Lines);
     }
 }

@@ -38,7 +38,7 @@ internal sealed record PaddleCustomerMatch(string? CustomerId);
 ///     <para>
 ///         A call that is not Ok is logged as a warning with its method, its path template, the HTTP status and
 ///         Paddle's error code only: never the key, a secret, a body, a reference, an email or a path with its ids
-///         (FR-CL-09, FR-CL-10).
+///         (FR-CL-09, FR-CL-10). A status the package does not map is logged with the path template too (FR-CK-16).
 ///     </para>
 /// </remarks>
 /// <param name="http">The registration's client.</param>
@@ -49,6 +49,9 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
     private const string TransactionsPath = "transactions";
+
+    // One transaction's path as it is logged: never with the id.
+    private const string TransactionPath = "transactions/{id}";
 
     private const string CustomersPath = "customers";
 
@@ -113,6 +116,53 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
     public Task<BillingResult<string>> CreateCustomerAsync(string email, CancellationToken cancellationToken) =>
         SendAsync(HttpMethod.Post, CustomersPath, CustomersPath, new Dictionary<string, object?> { ["email"] = email },
             root => Text(root, "data", "id") is { Length: > 0 } id ? id : null, cancellationToken);
+
+    /// <summary>
+    ///     Reads where a transaction stands (<c>GET /transactions/{id}</c>): <c>draft</c> and <c>ready</c> are Open;
+    ///     <c>billed</c>, <c>paid</c>, <c>completed</c> and <c>past_due</c> are Paid; <c>canceled</c> is Canceled
+    ///     (FR-CK-14).
+    /// </summary>
+    /// <param name="transactionId">Paddle's id of the transaction, sent as one escaped path segment.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    /// <returns>
+    ///     Ok with the neutral state and Paddle's status exactly as it wrote it (FR-CK-15). Unavailable, logged with
+    ///     the path template and the status, for a status that is none of those (FR-CK-16): read as closed, it could
+    ///     let a checkout that is paid be paid again.
+    /// </returns>
+    public async Task<BillingResult<CheckoutStatus>> GetCheckoutStateAsync(string transactionId,
+        CancellationToken cancellationToken)
+    {
+        var read = await SendAsync(HttpMethod.Get, $"{TransactionsPath}/{Uri.EscapeDataString(transactionId)}",
+            TransactionPath, null, root => Text(root, "data", "status"), cancellationToken);
+
+        if (read.Outcome != BillingOutcomes.Ok)
+        {
+            return read.Outcome == BillingOutcomes.Rejected
+                ? BillingResult<CheckoutStatus>.Rejected(read.ErrorCode)
+                : BillingResult<CheckoutStatus>.Unavailable();
+        }
+
+        var status = read.Value!;
+
+        CheckoutStates? state = status switch
+        {
+            "draft" or "ready" => CheckoutStates.Open,
+            "billed" or "paid" or "completed" or "past_due" => CheckoutStates.Paid,
+            "canceled" => CheckoutStates.Canceled,
+            _ => null
+        };
+
+        if (state is { } mapped)
+        {
+            return BillingResult<CheckoutStatus>.Ok(new CheckoutStatus(mapped, status));
+        }
+
+        // A status is Paddle's word, not the customer's: it is safe to log.
+        logger.LogWarning("Paddle answered {Method} /{Path} with a status the package does not map: {RawStatus}",
+            HttpMethod.Get, TransactionPath, status);
+
+        return BillingResult<CheckoutStatus>.Unavailable();
+    }
 
     // A web address only: on Linux a path such as /checkout parses as an absolute file address.
     private static CheckoutSession? ReadSession(JsonElement root) =>

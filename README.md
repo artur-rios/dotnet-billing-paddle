@@ -9,8 +9,8 @@ It is an extraction: a working, tested implementation exists in Heimdall (`heimd
 `develop`, commit `fe19831e`). The job is to move it out, take Heimdall's names out of it, keep its
 behaviour, and then extend it to the full contract of `ArturRios.Billing`'s first version.
 
-> **Status:** the provider registers from its settings (UC-01) and starts checkouts (UC-02); the other use cases
-> come next.
+> **Status:** the provider registers from its settings (UC-01), starts checkouts (UC-02) and reads a checkout's
+> state (UC-03); the other use cases come next.
 > `ArturRios.Billing.Paddle` is not on nuget.org until its first release, `0.1.0`.
 
 ## What it does
@@ -272,7 +272,7 @@ view.
 |---|---|---|---|
 | [#2](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/2) | UC-01 — Register the provider | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
 | [#3](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/3) | UC-02 — Start a checkout | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
-| [#4](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/4) | UC-03 — Read a checkout's state | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
+| [#4](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/4) | UC-03 — Read a checkout's state | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | done |
 | [#5](https://git.techcraftsmen.net/artur-rios/dotnet-billing-paddle/issues/5) | UC-04 — Cancel a checkout | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) | open |
 
 ### M-03 — Webhooks

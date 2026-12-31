@@ -7,7 +7,8 @@ namespace ArturRios.Billing.Paddle.Tests;
 
 /// <summary>
 ///     The provider's operations, each with the use case that built it. UC-02: the app starts a checkout, which
-///     becomes a Paddle transaction opened on the app's own page (FR-CK-01 – FR-CK-13, FR-CK-21, FR-CL-13).
+///     becomes a Paddle transaction opened on the app's own page (FR-CK-01 – FR-CK-13, FR-CK-21, FR-CL-13). UC-03: the
+///     app reads where a checkout stands, from its transaction's status (FR-CK-14 – FR-CK-16).
 /// </summary>
 [Trait("Category", "Unit")]
 public sealed class PaddleBillingProviderTests
@@ -17,6 +18,8 @@ public sealed class PaddleBillingProviderTests
     private const string Email = "ada@example.com";
     private const string TransactionId = "txn_fake_0001";
     private const string CustomerId = "ctm_fake_0001";
+
+    private static readonly string s_transactionPath = PaddleStub.TransactionPath(TransactionId);
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
@@ -35,6 +38,16 @@ public sealed class PaddleBillingProviderTests
         var stub = PaddleStub.Start();
         stub.Handler.Answer(HttpMethod.Post, PaddleStub.TransactionsPath, HttpStatusCode.Created,
             PaddleStub.Transaction(TransactionId, customerId is null ? "draft" : "ready", customerId));
+
+        return stub;
+    }
+
+    // A stub whose next GET /transactions/{id} answers the transaction, in a status.
+    private static PaddleStub Standing(string status)
+    {
+        var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK,
+            PaddleStub.Transaction(TransactionId, status));
 
         return stub;
     }
@@ -844,7 +857,309 @@ public sealed class PaddleBillingProviderTests
     }
 
     [Theory]
-    [InlineData(ProviderOperations.GetCheckoutState, "UC-03")]
+    [InlineData("draft", CheckoutStates.Open)]
+    [InlineData("ready", CheckoutStates.Open)]
+    [InlineData("billed", CheckoutStates.Paid)]
+    [InlineData("paid", CheckoutStates.Paid)]
+    [InlineData("completed", CheckoutStates.Paid)]
+    [InlineData("past_due", CheckoutStates.Paid)]
+    [InlineData("canceled", CheckoutStates.Canceled)]
+    public async Task GivenATransactionInADocumentedStatus_WhenTheAppReadsTheCheckout_ThenItsStateAndStatusAreAnswered(
+        string status, CheckoutStates state)
+    {
+        // Given
+        using var stub = Standing(status);
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then: the neutral state, and Paddle's status exactly as it reported it (steps 3 and 4, FR-CK-14, FR-CK-15)
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal((state, status), (result.Value!.State, result.Value.RawStatus));
+
+        // And: one read of the transaction, which sends nothing but its id and the key (step 2)
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal(($"GET {s_transactionPath}", "", null), (Route(request), request.Query, request.Body));
+        Assert.Equal($"Bearer {PaddleSettings.ApiKey}", request.Headers["Authorization"]);
+        Assert.DoesNotContain(request.Headers.Keys,
+            name => name.Contains("idempotency", StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(stub.Logs.Lines);
+    }
+
+    [Fact]
+    public async Task GivenATransactionPaddleDoesNotKnow_WhenTheAppReadsTheCheckout_ThenItIsRejectedWithPaddlesCode()
+    {
+        // Given (AF-01)
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.NotFound,
+            PaddleStub.Error("not_found"));
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (result.Outcome, result.ErrorCode));
+        Assert.Null(result.Value);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, "authentication_malformed")]
+    [InlineData(HttpStatusCode.Forbidden, "forbidden")]
+    public async Task GivenPaddleRefusesTheApiKey_WhenTheAppReadsTheCheckout_ThenItIsRejectedWithPaddlesCode(
+        HttpStatusCode status, string code)
+    {
+        // Given (AF-02)
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, status, PaddleStub.Error(code, "authentication"));
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, code), (result.Outcome, result.ErrorCode));
+    }
+
+    [Fact]
+    public async Task GivenARefusalWithoutAnErrorCode_WhenTheAppReadsTheCheckout_ThenItIsRejectedWithNoCode()
+    {
+        // Given: a 4xx that is not Paddle's JSON
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.NotFound, "Not Found", "text/plain");
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then (FR-CL-02)
+        Assert.Equal((BillingOutcomes.Rejected, null), (result.Outcome, result.ErrorCode));
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("expired")]
+    [InlineData("Draft")]
+    [InlineData("PAID")]
+    [InlineData(" canceled")]
+    [InlineData("")]
+    public async Task GivenAStatusThePackageDoesNotMap_WhenTheAppReadsTheCheckout_ThenItIsUnavailableAndLogged(
+        string status)
+    {
+        // Given (AF-03): a status Paddle does not document, or not as Paddle writes it
+        using var stub = Standing(status);
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then: never a guess, which could let a paid checkout be paid again; the status is logged with the path
+        // template (FR-CK-16)
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Null(result.Value);
+        Assert.Equal($"Paddle answered GET /transactions/{{id}} with a status the package does not map: {status}",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenPaddleFails_WhenTheAppReadsTheCheckout_ThenItIsUnavailableAndLoggedByPathTemplate()
+    {
+        // Given (AF-04)
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.ServiceUnavailable);
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Unavailable, null), (result.Outcome, result.ErrorCode));
+        Assert.Equal("Paddle failed GET /transactions/{id} with 503", Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenPaddleTimesOut_WhenTheAppReadsTheCheckout_ThenItIsUnavailableAndLoggedByPathTemplate()
+    {
+        // Given (AF-04)
+        using var stub = PaddleStub.Start();
+        stub.Handler.AnswerTimeout(HttpMethod.Get, s_transactionPath);
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Equal("Paddle timed out on GET /transactions/{id}", Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenPaddleCannotBeReached_WhenTheAppReadsTheCheckout_ThenItIsUnavailableAndLoggedByPathTemplate()
+    {
+        // Given (AF-04)
+        using var stub = PaddleStub.Start();
+        stub.Handler.AnswerNetworkFailure(HttpMethod.Get, s_transactionPath);
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Equal("Paddle was unreachable on GET /transactions/{id}", Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Theory]
+    [InlineData("<html>Maintenance</html>")]
+    [InlineData("{\"data\":null}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\"}}")]
+    [InlineData("{\"data\":{\"id\":\"txn_fake_0001\",\"status\":null}}")]
+    public async Task GivenATransactionWithoutAStatus_WhenTheAppReadsTheCheckout_ThenItIsUnavailable(string answer)
+    {
+        // Given: a 2xx the read cannot find a status in
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, s_transactionPath, HttpStatusCode.OK, answer);
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync(TransactionId, Token);
+
+        // Then (FR-CL-06)
+        Assert.Equal(BillingOutcomes.Unavailable, result.Outcome);
+        Assert.Equal("Paddle answered GET /transactions/{id} with 200, but not what was asked",
+            Assert.Single(stub.Logs.Lines).Message);
+    }
+
+    [Fact]
+    public async Task GivenAnIdWithCharactersOfAnAddress_WhenTheAppReadsTheCheckout_ThenTheyAreEscaped()
+    {
+        // Given: an id is the app's to pass and Paddle's to know; it names one transaction, whatever it holds
+        const string escaped = "/transactions/txn%20fake%2F0001%3Fstatus%3Dpaid%23x";
+        using var stub = PaddleStub.Start();
+        stub.Handler.Answer(HttpMethod.Get, escaped, HttpStatusCode.NotFound, PaddleStub.Error("not_found"));
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync("txn fake/0001?status=paid#x", Token);
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "not_found"), (result.Outcome, result.ErrorCode));
+        var request = Assert.Single(stub.Requests);
+        Assert.Equal((escaped, ""), (request.Path, request.Query));
+    }
+
+    [Fact]
+    public async Task GivenNoCheckoutId_WhenTheAppReadsTheCheckout_ThenTheArgumentIsRefused()
+    {
+        // Given
+        using var stub = PaddleStub.Start();
+
+        // Then: a programming error, not an answer of Paddle's
+        await Assert.ThrowsAsync<ArgumentNullException>(() => stub.Provider().GetCheckoutStateAsync(null!, Token));
+        Assert.Empty(stub.Requests);
+    }
+
+    [Fact]
+    public async Task GivenTheCallersTokenIsCanceled_WhenTheAppReadsTheCheckout_ThenTheCancellationIsTheCallers()
+    {
+        // Given: the one way a call throws
+        using var stub = Standing("ready");
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync();
+
+        // Then
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            stub.Provider().GetCheckoutStateAsync(TransactionId, canceled.Token));
+    }
+
+    [Fact]
+    public async Task GivenStatusesTheKitQueues_WhenAnyCheckoutIsRead_ThenTheStubReportsEachExactlyAsGiven()
+    {
+        // Given: the stub as the conformance kit programs it, with a status Paddle documents and one of the kit's
+        // own making, each for the next read, whatever checkout it names
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.GetCheckoutState, StubAnswer.Status("past_due"));
+        stub.Answer(ProviderOperations.GetCheckoutState, StubAnswer.Status("kit-status-0001"));
+
+        // When
+        var documented = await provider.GetCheckoutStateAsync("txn_fake_kit_0001", Token);
+        var undocumented = await provider.GetCheckoutStateAsync("txn_fake_kit_0002", Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, documented.Outcome);
+        Assert.Equal((CheckoutStates.Paid, "past_due"), (documented.Value!.State, documented.Value.RawStatus));
+        Assert.Equal(BillingOutcomes.Unavailable, undocumented.Outcome);
+        Assert.EndsWith("does not map: kit-status-0001", Assert.Single(stub.Logs.Lines).Message);
+
+        // And: each read is a call of the operation, answered as Paddle answers the transaction it names
+        Assert.Equal(new[] { "GET /transactions/txn_fake_kit_0001", "GET /transactions/txn_fake_kit_0002" },
+            Routes(stub));
+        Assert.All(stub.Calls, call => Assert.Equal(new StubCall(ProviderOperations.GetCheckoutState), call));
+        Assert.Equal(2, stub.Calls.Count);
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnOkAnswerTheKitQueues_WhenACheckoutIsRead_ThenItIsATransactionStillOpen()
+    {
+        // Given: Ok says no status, so the stub reports the one of a transaction just created
+        using var stub = PaddleStub.Start();
+        stub.Answer(ProviderOperations.GetCheckoutState, StubAnswer.Ok());
+
+        // When
+        var result = await stub.Provider().GetCheckoutStateAsync("txn_fake_kit_0001", Token);
+
+        // Then
+        Assert.Equal(BillingOutcomes.Ok, result.Outcome);
+        Assert.Equal((CheckoutStates.Open, "draft"), (result.Value!.State, result.Value.RawStatus));
+    }
+
+    [Fact]
+    public async Task GivenEachFailureTheKitQueues_WhenACheckoutIsRead_ThenTheStubAnswersItInPaddlesForm()
+    {
+        // Given: the kit's neutral answers, each used up by one read
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        StubAnswer[] answers =
+        [
+            StubAnswer.ClientError("kit_refused"), StubAnswer.ServerError(), StubAnswer.Timeout(),
+            StubAnswer.NetworkFailure(), StubAnswer.NotWhatWasAsked()
+        ];
+        var results = new List<BillingResult<CheckoutStatus>>();
+
+        // When
+        foreach (var answer in answers)
+        {
+            stub.Answer(ProviderOperations.GetCheckoutState, answer);
+            results.Add(await provider.GetCheckoutStateAsync($"txn_fake_kit_{results.Count:D4}", Token));
+        }
+
+        // Then
+        Assert.Equal((BillingOutcomes.Rejected, "kit_refused"), (results[0].Outcome, results[0].ErrorCode));
+        Assert.All(results.Skip(1), result => Assert.Equal(BillingOutcomes.Unavailable, result.Outcome));
+        Assert.Equal(5, stub.Calls.Count);
+        Assert.Empty(stub.Handler.UnmatchedRequests);
+    }
+
+    [Fact]
+    public async Task GivenAnAnswerQueuedForAReadAndOneForACheckout_WhenEachOperationIsCalled_ThenEachGetsItsOwn()
+    {
+        // Given: an answer waits for its own operation, and one answer serves one read
+        using var stub = PaddleStub.Start();
+        var provider = stub.Provider();
+        stub.Answer(ProviderOperations.GetCheckoutState, StubAnswer.Status("paid"));
+        stub.Answer(ProviderOperations.CreateCheckout, StubAnswer.Ok());
+
+        // When
+        var started = await provider.CreateCheckoutAsync(Plan(), Key, Token);
+        var read = await provider.GetCheckoutStateAsync(started.Value!.Id, Token);
+        var readAgain = await provider.GetCheckoutStateAsync(started.Value.Id, Token);
+
+        // Then: the second read finds no answer queued, as any request the kit did not program
+        Assert.Equal((BillingOutcomes.Ok, "paid"), (read.Outcome, read.Value!.RawStatus));
+        Assert.Equal(BillingOutcomes.Unavailable, readAgain.Outcome);
+        Assert.Equal(
+            new[]
+            {
+                ProviderOperations.CreateCheckout, ProviderOperations.GetCheckoutState,
+                ProviderOperations.GetCheckoutState
+            }, stub.Calls.Select(call => call.Operation));
+        Assert.Single(stub.Handler.UnmatchedRequests);
+    }
+
+    [Theory]
     [InlineData(ProviderOperations.CancelCheckout, "UC-04")]
     [InlineData(ProviderOperations.ChangePlan, "UC-05")]
     [InlineData(ProviderOperations.ChangeQuantity, "UC-06")]

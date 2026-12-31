@@ -33,6 +33,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   without an id or a checkout address are Unavailable, and nothing is thrown but the caller's own cancellation.
   Paddle's API takes no idempotency key, so the key is checked and not sent: a checkout started again after a
   timeout creates a second draft transaction, and the first is never paid.
+- Reading a checkout's state (UC-03, #4): `GetCheckoutStateAsync` reads the checkout's Paddle transaction and
+  answers its neutral state with Paddle's status exactly as Paddle reported it: `draft` and `ready` are Open;
+  `billed`, `paid`, `completed` and `past_due` are Paid; `canceled` is Canceled. An id Paddle does not know and a
+  refused API key are Rejected with Paddle's error code; a failure, a timeout, an unreachable Paddle and an answer
+  without a status are Unavailable. Any other status is Unavailable too, never a guess, and is logged as a warning
+  with the path template and that status, without the transaction's id.
 - Logging: a call Paddle refuses or fails, or that times out, cannot be reached or cannot be read, is logged once as
   a warning with its method, its path template, the HTTP status and Paddle's error code, and never a key, a secret,
   a body, a reference, an email or an id.

@@ -21,9 +21,10 @@ namespace ArturRios.Billing.Paddle.Tests.Support;
 ///     <para>
 ///         The conformance kit programs it in neutral terms instead (<see cref="Answer" />): an answer queued for an
 ///         operation is turned into Paddle's route and JSON body when that operation's next request arrives, whatever
-///         id the request names, and each request is recorded in <see cref="Calls" /> under its operation. Each use
-///         case adds the routes of its operations (<see cref="OperationOf" />, <see cref="Serve" />), and UC-11 the
-///         bodies of Paddle's events.
+///         id the request names, and each request is recorded in <see cref="Calls" /> under its operation. A status
+///         queued for a read of a checkout is the status of the transaction that read names, reported exactly as given,
+///         one of Paddle's or not. Each use case adds the routes of its operations (<see cref="OperationOf" />,
+///         <see cref="Serve" />), and UC-11 the bodies of Paddle's events.
 ///     </para>
 /// </remarks>
 public sealed class PaddleStub : IBillingProviderStub, IDisposable
@@ -85,6 +86,9 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
         }
     }
 
+    /// <summary>Where one transaction is read, as the request's address carries it: its id escaped.</summary>
+    public static string TransactionPath(string id) => $"{TransactionsPath}/{Uri.EscapeDataString(id)}";
+
     /// <summary>Starts a stub for one test.</summary>
     public static PaddleStub Start() => new();
 
@@ -104,7 +108,7 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     {
         ArgumentNullException.ThrowIfNull(answer);
 
-        if (operation != ProviderOperations.CreateCheckout)
+        if (operation is not (ProviderOperations.CreateCheckout or ProviderOperations.GetCheckoutState))
         {
             throw new NotSupportedException(
                 $"{UseCaseOf(operation)} adds the stub's route for {operation}; the stub has none yet.");
@@ -243,19 +247,28 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
             if (_answers.TryGetValue(operation, out var queue) && queue.Count > 0)
             {
-                Serve(queue, method, path, query["email"], sent);
+                Serve(operation, queue, method, path, query["email"], sent);
             }
         }
     }
 
     // The operation a request serves, by its method and the shape of its path. Finding or creating a customer is part
-    // of starting a checkout (FR-CK-21).
+    // of starting a checkout (FR-CK-21). A read of one transaction, whatever its id, is a read of a checkout's state.
     private static ProviderOperations? OperationOf(HttpMethod method, string path) => (method.Method, path) switch
     {
         ("POST", TransactionsPath) => ProviderOperations.CreateCheckout,
         ("GET" or "POST", CustomersPath) => ProviderOperations.CreateCheckout,
+        ("GET", _) when TransactionIdIn(path) is not null => ProviderOperations.GetCheckoutState,
         _ => null
     };
+
+    // The id a path of one transaction names (/transactions/{id}), as the request wrote it before escaping it; null
+    // for any other path.
+    private static string? TransactionIdIn(string path) =>
+        path.StartsWith($"{TransactionsPath}/", StringComparison.Ordinal) &&
+        path[(TransactionsPath.Length + 1)..] is { Length: > 0 } id && !id.Contains('/')
+            ? Uri.UnescapeDataString(id)
+            : null;
 
     // What Paddle's API saw of a call, in the kit's terms. Paddle takes a checkout's email in the requests that find
     // or create the customer, so the transaction's call reports the email of the customer it names.
@@ -276,11 +289,13 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
     }
 
     // Queues Paddle's form of the kit's answer for the request that just arrived. A failure answers the first request
-    // the operation makes; Ok answers every one of them, and is used up by the request that ends the operation.
-    private void Serve(Queue<StubAnswer> queue, HttpMethod method, string path, string? emailAsked, JsonElement sent)
+    // the operation makes; Ok answers every one of them, and is used up by the request that ends the operation: the
+    // transaction's creation for a checkout, which may look for its customer first, and the one read for a state.
+    private void Serve(ProviderOperations operation, Queue<StubAnswer> queue, HttpMethod method, string path,
+        string? emailAsked, JsonElement sent)
     {
         var answer = queue.Peek();
-        var ends = path == TransactionsPath;
+        var ends = operation != ProviderOperations.CreateCheckout || path == TransactionsPath;
 
         if (ends || answer.Kind is not (StubAnswerKinds.Ok or StubAnswerKinds.Status))
         {
@@ -305,10 +320,24 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
                 Handler.Answer(method, path, HttpStatusCode.OK, Data(null));
                 break;
             default:
-                Accept(method, path, emailAsked, sent);
+                if (operation == ProviderOperations.GetCheckoutState)
+                {
+                    Report(method, path, answer);
+                }
+                else
+                {
+                    Accept(method, path, emailAsked, sent);
+                }
+
                 break;
         }
     }
+
+    // Paddle answering the read of a transaction: the one the path names, in the status the kit gave, written exactly
+    // as given, whether Paddle documents it or not. An Ok answer gives no status: the transaction is as it was created.
+    private void Report(HttpMethod method, string path, StubAnswer answer) =>
+        Handler.Answer(method, path, HttpStatusCode.OK,
+            Transaction(TransactionIdIn(path)!, answer.RawStatus ?? "draft"));
 
     // Paddle accepting a request of a checkout: the customer with the email asked, if the stub has one; a new
     // customer, or a conflict when the email is taken; and the transaction, opening on the address the request gave.
@@ -373,7 +402,6 @@ public sealed class PaddleStub : IBillingProviderStub, IDisposable
 
     private static string UseCaseOf(ProviderOperations operation) => operation switch
     {
-        ProviderOperations.GetCheckoutState => "UC-03",
         ProviderOperations.CancelCheckout => "UC-04",
         ProviderOperations.ChangePlan => "UC-05",
         ProviderOperations.ChangeQuantity => "UC-06",
