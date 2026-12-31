@@ -221,7 +221,11 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
         return new PaddleCustomerMatch(null);
     }
 
-    private static JsonElement? Member(JsonElement element, params string[] path)
+    /// <summary>The member a path of names leads to, through objects only.</summary>
+    /// <param name="element">Where the path starts.</param>
+    /// <param name="path">The names, outermost first.</param>
+    /// <returns>The member; null when a name is missing or what holds it is no object.</returns>
+    internal static JsonElement? Member(JsonElement element, params string[] path)
     {
         foreach (var name in path)
         {
@@ -234,7 +238,11 @@ internal sealed class PaddleClient(HttpClient http, ILogger<PaddleClient> logger
         return element;
     }
 
-    private static string? Text(JsonElement element, params string[] path) =>
+    /// <summary>The text a path of names leads to.</summary>
+    /// <param name="element">Where the path starts.</param>
+    /// <param name="path">The names, outermost first.</param>
+    /// <returns>The text; null when the member is missing or is no text.</returns>
+    internal static string? Text(JsonElement element, params string[] path) =>
         Member(element, path) is { ValueKind: JsonValueKind.String } text ? text.GetString() : null;
 
     /// <summary>Sends one call and turns Paddle's answer into the contract's result.</summary>

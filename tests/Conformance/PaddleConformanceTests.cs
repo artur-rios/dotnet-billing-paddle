@@ -31,28 +31,20 @@ public static class PaddleConformanceTests
     public sealed class Checkout : CheckoutConformance<PaddleFixture>;
 
     /// <summary>
-    ///     UC-02's part of the reference proof suite. <c>ReferenceProofConformance&lt;PaddleFixture&gt;</c> also reads
-    ///     signed events, so UC-11 derives it and deletes this class.
+    ///     UC-11: a webhook is read only when its <c>Paddle-Signature</c> verifies under the provider's own secret,
+    ///     against the <c>now</c> the caller passes and within the declared five minutes, at their edges; a signed
+    ///     body that is no event of Paddle's is Unreadable; the header is found under a name in any case; and reading
+    ///     never throws, whatever the body and the headers.
     /// </summary>
-    public sealed class ProvingACheckoutsReference : ConformanceSuite<PaddleFixture>
-    {
-        [Fact]
-        public Task GivenASubscriptionAndAPurchase_WhenTheKitStartsEach_ThenItsReferenceReachesTheStubWithAProof() =>
-            CheckAsync(async check =>
-            {
-                foreach (var request in new[] { Subscription(check), Purchase(check) })
-                {
-                    check.Stub.Answer(ProviderOperations.CreateCheckout, StubAnswer.Ok());
-                    var mark = check.Stub.Calls.Count;
+    public sealed class Webhook : WebhookConformance<PaddleFixture>;
 
-                    await StartAsync(check, request);
-
-                    var call = Assert.Single(check.Stub.Calls.Skip(mark));
-                    Assert.Equal(request.Reference, call.Reference);
-                    Assert.True(ReferenceProof.Verifies(call.Reference, call.Proof, check.Fixture.WebhookSecret));
-                }
-            });
-    }
+    /// <summary>
+    ///     UC-02 and UC-11: a checkout, for a subscription and for a one-off purchase, reaches Paddle with its
+    ///     reference and a proof the library verifies; a signed event reports its reference only with a valid proof,
+    ///     and none for a missing, malformed or wrong one; and a provider registered with other reference proof
+    ///     options signs and verifies with them, under their field names.
+    /// </summary>
+    public sealed class ReferenceProof : ReferenceProofConformance<PaddleFixture>;
 
     /// <summary>
     ///     UC-02's, UC-03's and UC-04's part of the result suite. <c>BillingResultConformance&lt;PaddleFixture&gt;</c>
@@ -232,13 +224,10 @@ public static class PaddleConformanceTests
             });
     }
 
-    // The checkouts the kit opens: a subscription to the catalog plan, monthly, and a one-off purchase of the catalog
-    // product, each for one unit, with a reference of the check's own, which no log line may carry.
+    // The checkout the kit opens: a subscription to the catalog plan, monthly, for one unit, with a reference of the
+    // check's own, which no log line may carry.
     private static CheckoutRequest Subscription(CheckContext check) => CheckoutRequest.ForSubscription(
         check.Catalog.PlanCode, check.Catalog.PlanCycles[0], Reference(check), CheckoutStyles.Embedded);
-
-    private static CheckoutRequest Purchase(CheckContext check) => CheckoutRequest.ForPurchase(
-        check.Catalog.ProductCode, Reference(check), CheckoutStyles.Embedded);
 
     private static string Reference(CheckContext check) => check.Sentinels.Next(SentinelKinds.Reference);
 

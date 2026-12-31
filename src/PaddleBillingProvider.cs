@@ -7,12 +7,16 @@ namespace ArturRios.Billing.Paddle;
 /// <remarks>
 ///     <para>
 ///         <see cref="PaddleBillingRegistration" /> registers it. Each operation comes with its use case (UC-02 to
-///         UC-11); until then it throws <see cref="NotSupportedException" />, naming the use case.
+///         UC-10); until then it throws <see cref="NotSupportedException" />, naming the use case.
 ///     </para>
 ///     <para>
 ///         A built operation never throws for anything Paddle or the network does: it answers Rejected, with Paddle's
 ///         error code or one of <see cref="BillingErrorCodes" />, or Unavailable. Only the caller's own cancellation
 ///         token ends a call, with <see cref="OperationCanceledException" />.
+///     </para>
+///     <para>
+///         <see cref="ReadWebhook" /> authenticates a webhook request of Paddle's and reads it into a neutral event;
+///         it calls nothing, and never throws either.
 ///     </para>
 ///     <para>
 ///         Paddle's API takes no idempotency key, so the key of a creating or changing call is checked and not sent:
@@ -28,6 +32,8 @@ public sealed class PaddleBillingProvider : IBillingProvider
     // Paddle serves no checkout page of its own: a transaction opens on the app's page, with Paddle.js.
     private static readonly CheckoutStyles[] s_styles = [CheckoutStyles.Embedded];
 
+    private readonly PaddleWebhookReader _webhooks;
+
     /// <summary>Creates the provider; registration does it, from the app's checked settings.</summary>
     /// <param name="client">Paddle's API, over the registration's HTTP client.</param>
     /// <param name="options">The checked settings.</param>
@@ -37,6 +43,7 @@ public sealed class PaddleBillingProvider : IBillingProvider
         Client = client;
         Options = options;
         ProofOptions = proofOptions;
+        _webhooks = new PaddleWebhookReader(options, proofOptions);
     }
 
     /// <summary>Paddle's API, over the registration's HTTP client.</summary>
@@ -226,9 +233,48 @@ public sealed class PaddleBillingProvider : IBillingProvider
     public Task<BillingResult<IReadOnlyList<Price>>> GetPricesAsync(CancellationToken cancellationToken) =>
         throw new NotSupportedException("UC-10 reads prices.");
 
-    /// <inheritdoc />
+    /// <summary>
+    ///     Authenticates a webhook request of Paddle's and reads it into a neutral event, without acting on it. The
+    ///     request is authentic when its <c>Paddle-Signature</c> header, found under a name in any case, carries an
+    ///     <c>h1</c> that is the HMAC-SHA256 of <c>"{ts}:{body}"</c> under the webhook secret, with <c>ts</c> within
+    ///     five minutes of <paramref name="now" />, either way. The body is parsed only then.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         Every <c>subscription.*</c> event carries its subscription: Paddle's status, mapped one to one
+    ///         (<c>trialing</c>, <c>active</c>, <c>past_due</c>, <c>paused</c>, <c>canceled</c>) and kept as Paddle
+    ///         wrote it, with any other status Unknown; the plan code and cycle of its first item's price, when the
+    ///         price map holds it as a plan's; that item's quantity and trial end; the end of the billing period; and
+    ///         a scheduled cancellation, as canceling at period end with its date. A <c>transaction.completed</c>
+    ///         event whose transaction belongs to no subscription carries a one-off purchase: the product code of
+    ///         its first item's price, that item's quantity, the grand total in minor units and its currency. Any
+    ///         other event carries neither.
+    ///     </para>
+    ///     <para>
+    ///         The reference is reported only when the custom data holds it with a proof that verifies under the
+    ///         webhook secret and the app's <see cref="ReferenceProofOptions" />: anyone can open a checkout of their
+    ///         own naming any reference. Without it the event is still read, about no reference.
+    ///     </para>
+    ///     <para>
+    ///         Reading calls nothing at Paddle, logs nothing and never throws. Paddle delivers an event more than
+    ///         once, and not always in order: the app de-duplicates by the event's id.
+    ///     </para>
+    /// </remarks>
+    /// <param name="headers">
+    ///     The request's headers; <see cref="WebhookHeaders" /> builds the dictionary from a host's own.
+    /// </param>
+    /// <param name="body">The request's raw body, exactly as received: a body parsed and written again fails.</param>
+    /// <param name="now">The current time, held against the signature's; the package never reads the clock.</param>
+    /// <returns>
+    ///     Invalid for a request with no signature header, one that cannot be parsed, a signature that does not match,
+    ///     or a time more than five minutes from <paramref name="now" />. Unreadable for an authentic request whose
+    ///     body is not a JSON object, lacks <c>event_id</c>, <c>event_type</c> or a valid <c>occurred_at</c>, or is
+    ///     about a subscription or a one-off purchase that cannot be read: a subscription without an id, a status or
+    ///     a first item with a quantity of at least one, or a purchase without an id, such an item, a grand total or a
+    ///     three-letter currency. One Event otherwise.
+    /// </returns>
     public WebhookReading ReadWebhook(IReadOnlyDictionary<string, string> headers, string body, DateTimeOffset now) =>
-        throw new NotSupportedException("UC-11 reads a webhook.");
+        _webhooks.Read(headers, body, now);
 
     // The Paddle customer with an email, found or created (FR-CK-21): a transaction takes a customer only by id.
     // Another call may create the customer between the search and the create, which Paddle then refuses with a 409:

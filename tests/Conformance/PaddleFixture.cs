@@ -6,8 +6,8 @@ namespace ArturRios.Billing.Paddle.Tests.Conformance;
 
 /// <summary>
 ///     What the conformance kit checks the provider with: Paddle registered from settings that map the kit's catalog to
-///     made-up Paddle ids, every request routed to <see cref="PaddleStub" />, and what Paddle's API documents (NFR-07).
-///     UC-11 adds the signers.
+///     made-up Paddle ids, every request routed to <see cref="PaddleStub" />, webhooks signed the way Paddle signs
+///     them, and what Paddle's API documents (NFR-07).
 /// </summary>
 public sealed class PaddleFixture : IBillingProviderFixture
 {
@@ -30,7 +30,15 @@ public sealed class PaddleFixture : IBillingProviderFixture
     private const string CheckoutUrl = "PADDLE_CHECKOUT_URL";
     private const string CouponIds = "PADDLE_COUPON_IDS";
 
-    private readonly PaddleStub _stub = new();
+    // A secret in the form of Paddle's, of another notification destination: not the one the settings carry.
+    private const string AnotherWebhookSecret =
+        "pdl_ntfset_conformance_sentinel_of_another_destination_not_a_real_secret";
+
+    // The stub writes an event about the catalog's plan or product with the price id the settings map it to.
+    private readonly PaddleStub _stub = new()
+    {
+        Prices = PlanMap.Parse(PriceMap(ConformanceCatalog.Default), PriceIds)
+    };
 
     /// <summary>A sentinel notification secret, never a real one.</summary>
     public string WebhookSecret => "pdl_ntfset_conformance_sentinel_not_a_real_secret";
@@ -38,13 +46,16 @@ public sealed class PaddleFixture : IBillingProviderFixture
     /// <inheritdoc />
     public IBillingProviderStub Stub => _stub;
 
-    /// <inheritdoc />
-    public IWebhookSigner Signer =>
-        throw new NotSupportedException("UC-11 signs webhooks the way Paddle does (Paddle-Signature).");
+    /// <summary>
+    ///     Signs a body the way Paddle does, in <c>Paddle-Signature</c>, with <see cref="WebhookSecret" />.
+    /// </summary>
+    public IWebhookSigner Signer => PaddleEvents.Signer(WebhookSecret);
 
-    /// <inheritdoc />
-    public IWebhookSigner SignerWithAnotherSecret =>
-        throw new NotSupportedException("UC-11 signs webhooks with another secret of Paddle's form.");
+    /// <summary>
+    ///     Signs as <see cref="Signer" /> does, with the secret of another notification destination: a webhook the
+    ///     provider under test must read Invalid.
+    /// </summary>
+    public IWebhookSigner SignerWithAnotherSecret => PaddleEvents.Signer(AnotherWebhookSecret);
 
     /// <inheritdoc />
     public ProviderCapabilities Capabilities { get; } = new()
@@ -91,11 +102,14 @@ public sealed class PaddleFixture : IBillingProviderFixture
             [$"{prefix}_{Environment}"] = "sandbox",
             [$"{prefix}_{ApiKey}"] = "pdl_sdbx_apikey_conformance_sentinel_not_a_real_key",
             [$"{prefix}_{WebhookSecretSetting}"] = WebhookSecret,
-            [$"{prefix}_{PriceIds}"] =
-                $"{catalog.PlanCode}:{PlanMonthlyPriceId}:{PlanYearlyPriceId},{catalog.ProductCode}:{ProductPriceId}",
+            [$"{prefix}_{PriceIds}"] = PriceMap(catalog),
             [$"{prefix}_{CheckoutUrl}"] = "https://app.kit.example/checkout",
             [$"{prefix}_{CouponIds}"] = $"{catalog.CouponCode}:{DiscountId}"
         };
+
+    // The price map setting: the catalog's plan, monthly and yearly, and its product, each to a made-up price id.
+    private static string PriceMap(ConformanceCatalog catalog) =>
+        $"{catalog.PlanCode}:{PlanMonthlyPriceId}:{PlanYearlyPriceId},{catalog.ProductCode}:{ProductPriceId}";
 
     /// <inheritdoc />
     public IReadOnlyCollection<string> RequiredSettings(string prefix) =>
