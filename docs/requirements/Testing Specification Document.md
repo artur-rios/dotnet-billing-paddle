@@ -51,18 +51,27 @@ is defined in the [Development Workflow Document](Development%20Workflow%20Docum
 | UC-01 | `PaddleOptionsTests`, `PaddleRegistrationTests`, `PaddleHttpLoggingTests` |
 | UC-02 – UC-10 | `PaddleClientTests`, `PaddleBillingProviderTests`, `PaddleHttpLoggingTests` |
 | UC-11 | `PaddleSignatureTests`, `PaddleWebhookReaderTests`, `PaddleWebhookEndToEndTests` |
-| Every use case | The matching tests of `PaddleConformanceTests` |
+| Every use case | The kit's suites it completes, derived in `PaddleConformanceTests` |
 
 No tests for: the neutral records and the core helpers, which `ArturRios.Billing` tests; plain
 settings types with no behaviour beyond their checks, which the options tests cover.
 
-`PaddleConformanceTests` declares that Paddle takes no idempotency keys (BR-26): the kit checks that a
-missing or over-long key is refused, and does not expect a key to reach the stub.
+`PaddleConformanceTests` derives the conformance kit's suites, each with one empty class over
+`PaddleFixture`, with nothing overridden and no check left out. A suite is derived in the use case after
+which everything it calls exists: UC-01 derives `SettingsConformance`, and `CheckoutConformance`,
+`SubscriptionConformance`, `PortalAndPriceConformance`, `WebhookConformance`, `ReferenceProofConformance`
+and `BillingResultConformance` follow with the use cases that complete them. Every check of every suite
+also fails when the provider logged an id, a reference, a key, a secret or a webhook body.
+
+`PaddleFixture` holds the capability declaration (NFR-07). It declares that Paddle takes no idempotency
+keys (BR-26): the kit checks that a missing or over-long key is refused, and does not expect a key to
+reach the stub.
 
 ## 4. Test project layout
 
 The test project mirrors the package, one test class per production class, named `<Class>Tests`.
-Heimdall's classes keep their names; only the namespace changes.
+Heimdall's classes keep their names; only the namespace changes. What the conformance kit needs, its
+suites and the fixture, is in `Conformance/`.
 
 ```
 src/
@@ -72,21 +81,25 @@ src/
     ├── PaddleBillingRegistration.cs
     ├── PaddleClient.cs
     ├── PaddleOptions.cs
+    ├── PaddleRegistrationOptions.cs
     ├── PaddleSignature.cs
     └── PaddleWebhookReader.cs
 tests/
 └── ArturRios.Billing.Paddle.Tests.csproj
     ├── PaddleBillingProviderTests.cs
     ├── PaddleClientTests.cs
-    ├── PaddleConformanceTests.cs
     ├── PaddleHttpLoggingTests.cs
     ├── PaddleOptionsTests.cs
     ├── PaddleRegistrationTests.cs
     ├── PaddleSignatureTests.cs
     ├── PaddleWebhookEndToEndTests.cs
     ├── PaddleWebhookReaderTests.cs
+    ├── Conformance/
+    │   ├── PaddleConformanceTests.cs
+    │   └── PaddleFixture.cs
     └── Support/
         ├── PaddleEvents.cs
+        ├── PaddleSettings.cs
         └── PaddleStub.cs
 ```
 
@@ -185,7 +198,9 @@ Apply this every time:
 1. Read the use case's main flow and every `AF-xx`.
 2. Write the failing tests for them, in the classes of §3, named Given-When-Then.
 3. Implement until they pass.
-4. Add or extend the conformance tests the use case touches, through `PaddleConformanceTests`.
+4. Derive in `PaddleConformanceTests` each kit suite the use case completes. Until a suite can be
+   derived, cover the use case's part of the contract with checks of its own there, over the kit's
+   `ConformanceSuite<PaddleFixture>.CheckAsync`, and remove each once a derived suite covers it.
 5. Run the whole suite, both categories, and fix until green.
 6. Confirm every test carries a `Category` trait and none is skipped.
 

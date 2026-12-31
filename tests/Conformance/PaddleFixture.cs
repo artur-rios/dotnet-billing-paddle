@@ -5,40 +5,102 @@ using Microsoft.Extensions.DependencyInjection;
 namespace ArturRios.Billing.Paddle.Tests.Conformance;
 
 /// <summary>
-///     What the conformance kit checks the provider with. The capability declaration is empty until the use cases fill
-///     it in from Paddle's API: UC-01 registers the provider here, and the conformance suites are derived for this
-///     fixture once there is a provider to check.
+///     What the conformance kit checks the provider with: Paddle registered from settings that map the kit's catalog to
+///     made-up Paddle ids, every request routed to <see cref="PaddleStub" />, and what Paddle's API documents (NFR-07).
+///     UC-11 adds the signers.
 /// </summary>
 public sealed class PaddleFixture : IBillingProviderFixture
 {
+    /// <summary>The made-up price id the kit plan's monthly cycle maps to.</summary>
+    public const string PlanMonthlyPriceId = "pri_kit_fake_plan_monthly";
+
+    /// <summary>The made-up price id the kit plan's yearly cycle maps to.</summary>
+    public const string PlanYearlyPriceId = "pri_kit_fake_plan_yearly";
+
+    /// <summary>The made-up price id the kit product maps to.</summary>
+    public const string ProductPriceId = "pri_kit_fake_product";
+
+    /// <summary>The made-up discount id the kit coupon maps to.</summary>
+    public const string DiscountId = "dsc_kit_fake_coupon";
+
+    private const string Environment = "PADDLE_ENVIRONMENT";
+    private const string ApiKey = "PADDLE_API_KEY";
+    private const string WebhookSecretSetting = "PADDLE_WEBHOOK_SECRET";
+    private const string PriceIds = "PADDLE_PRICE_IDS";
+    private const string CheckoutUrl = "PADDLE_CHECKOUT_URL";
+    private const string CouponIds = "PADDLE_COUPON_IDS";
+
+    private readonly PaddleStub _stub = new();
+
     /// <summary>A sentinel notification secret, never a real one.</summary>
     public string WebhookSecret => "pdl_ntfset_conformance_sentinel_not_a_real_secret";
 
     /// <inheritdoc />
-    public IBillingProviderStub Stub { get; } = new PaddleStub();
+    public IBillingProviderStub Stub => _stub;
 
     /// <inheritdoc />
     public IWebhookSigner Signer =>
         throw new NotSupportedException("UC-11 signs webhooks the way Paddle does (Paddle-Signature).");
 
     /// <inheritdoc />
+    public IWebhookSigner SignerWithAnotherSecret =>
+        throw new NotSupportedException("UC-11 signs webhooks with another secret of Paddle's form.");
+
+    /// <inheritdoc />
     public ProviderCapabilities Capabilities { get; } = new()
     {
-        Styles = new HashSet<CheckoutStyles>(),
-        CanCancelCheckout = false,
-        SubscriptionStatuses = [],
-        CheckoutStatuses = [],
-        WebhookTolerance = TimeSpan.Zero,
-        Currencies = [],
+        Styles = new HashSet<CheckoutStyles> { CheckoutStyles.Embedded },
+        CanCancelCheckout = true,
+        SubscriptionStatuses =
+        [
+            new DocumentedStatus<SubscriptionStates>("trialing", SubscriptionStates.Trialing),
+            new DocumentedStatus<SubscriptionStates>("active", SubscriptionStates.Active),
+            new DocumentedStatus<SubscriptionStates>("past_due", SubscriptionStates.PastDue),
+            new DocumentedStatus<SubscriptionStates>("paused", SubscriptionStates.Paused),
+            new DocumentedStatus<SubscriptionStates>("canceled", SubscriptionStates.Canceled)
+        ],
+        CheckoutStatuses =
+        [
+            new DocumentedStatus<CheckoutStates>("draft", CheckoutStates.Open),
+            new DocumentedStatus<CheckoutStates>("ready", CheckoutStates.Open),
+            new DocumentedStatus<CheckoutStates>("billed", CheckoutStates.Paid),
+            new DocumentedStatus<CheckoutStates>("paid", CheckoutStates.Paid),
+            new DocumentedStatus<CheckoutStates>("completed", CheckoutStates.Paid),
+            new DocumentedStatus<CheckoutStates>("past_due", CheckoutStates.Paid),
+            new DocumentedStatus<CheckoutStates>("canceled", CheckoutStates.Canceled)
+        ],
+        WebhookTolerance = TimeSpan.FromMinutes(5),
+        Currencies = ["USD"],
         TakesIdempotencyKeys = false
     };
 
     /// <inheritdoc />
     public void Register(IServiceCollection services, Func<string, string?> read, string prefix,
-        ReferenceProofOptions proofOptions) =>
-        throw new NotSupportedException("UC-01 registers the provider.");
+        ReferenceProofOptions proofOptions)
+    {
+        _stub.ProofOptions = proofOptions;
+        services.AddPaddleBilling(read, prefix, new PaddleRegistrationOptions { ReferenceProof = proofOptions });
+        services.AddHttpClient(PaddleBillingRegistration.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => _stub.Handler);
+    }
 
     /// <inheritdoc />
     public IReadOnlyDictionary<string, string> Settings(string prefix, ConformanceCatalog catalog) =>
-        throw new NotSupportedException("UC-01 maps the catalog to Paddle's ids.");
+        new Dictionary<string, string>
+        {
+            [$"{prefix}_{Environment}"] = "sandbox",
+            [$"{prefix}_{ApiKey}"] = "pdl_sdbx_apikey_conformance_sentinel_not_a_real_key",
+            [$"{prefix}_{WebhookSecretSetting}"] = WebhookSecret,
+            [$"{prefix}_{PriceIds}"] =
+                $"{catalog.PlanCode}:{PlanMonthlyPriceId}:{PlanYearlyPriceId},{catalog.ProductCode}:{ProductPriceId}",
+            [$"{prefix}_{CheckoutUrl}"] = "https://app.kit.example/checkout",
+            [$"{prefix}_{CouponIds}"] = $"{catalog.CouponCode}:{DiscountId}"
+        };
+
+    /// <inheritdoc />
+    public IReadOnlyCollection<string> RequiredSettings(string prefix) =>
+    [
+        $"{prefix}_{Environment}", $"{prefix}_{ApiKey}", $"{prefix}_{WebhookSecretSetting}", $"{prefix}_{PriceIds}",
+        $"{prefix}_{CheckoutUrl}"
+    ];
 }

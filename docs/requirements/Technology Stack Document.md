@@ -47,7 +47,7 @@ when the foundation issue adds the package, and written here then.
 | Package | Version | Used by | Role |
 | --- | --- | --- | --- |
 | **ArturRios.Billing** | `0.3.0` | The package | The contract: `IBillingProvider`, the neutral records and enums, `CheckoutRequestValidator`, `ReferenceProof`, `PrefixedSettings`, `PlanMap`, `CouponMap`, `SignatureComparison`, `WebhookHeaders` and `BillingErrorCodes`. |
-| **ArturRios.Billing.Testing** | `0.4.0` | The test project only | The conformance kit the provider runs. |
+| **ArturRios.Billing.Testing** | `0.5.0` | The test project only | The conformance kit the provider runs. |
 
 ### 3.2 Third-party
 
@@ -108,7 +108,7 @@ canonical list of the tools and versions.
 | Test SDK | Microsoft.NET.Test.Sdk | `18.13.0` | The `dotnet test` host. |
 | Coverage | coverlet.collector | `10.1.1` | Collects coverage in `ci/coverage.sh`. |
 | Coverage report | ReportGenerator (`dotnet-reportgenerator-globaltool`) | `5.6.5` | The HTML report the docs site serves. |
-| Conformance | ArturRios.Billing.Testing | `0.4.0` | The contract tests, run against the stubbed Paddle API. |
+| Conformance | ArturRios.Billing.Testing | `0.5.0` | The kit's suites, derived over `PaddleFixture` and run against the stubbed Paddle API. |
 | Test doubles | `PaddleStub`, ported from Heimdall, on a stub `HttpMessageHandler` | — | Answers Paddle's API in tests; no mocking library. |
 | Webhook test host | Microsoft.AspNetCore.TestHost | `10.0.16` | The minimal ASP.NET Core host of the Functional end-to-end webhook test. |
 
@@ -122,7 +122,7 @@ canonical list of the tools and versions.
 | SDK | .NET SDK | `10.0.405` |
 | Language | C# | `latest` |
 | First-party | ArturRios.Billing | `0.3.0` |
-| First-party | ArturRios.Billing.Testing | `0.4.0` |
+| First-party | ArturRios.Billing.Testing | `0.5.0` |
 | Third-party | Microsoft.Extensions.Http | `10.0.16` |
 | Third-party | Microsoft.Extensions.DependencyInjection.Abstractions | `10.0.16` |
 | Third-party | Microsoft.Extensions.Logging.Abstractions | `10.0.16` |
